@@ -640,6 +640,7 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   val id_illegal_insn = !cs_legal ||
     cs.fp_val && io.csr_decode.fp_illegal || // TODO check for illegal rm mode: (io.fpu.illegal_rm)
     cs.rocc && io.csr_decode.rocc_illegal ||
+    cs.is_vec && io.csr_decode.vector_illegal ||
     cs.is_amo && !io.status.isa('a'-'a')  ||
     (cs.fp_val && !cs.fp_single) && !io.status.isa('d'-'a') ||
     csr_en && (io.csr_decode.read_illegal || !csr_ren && io.csr_decode.write_illegal) ||

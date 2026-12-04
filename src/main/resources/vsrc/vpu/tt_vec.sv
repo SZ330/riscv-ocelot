@@ -46,6 +46,7 @@ module tt_vec #(
 
   //From ID
   input                                           i_id_vex_rts ,
+  input                                           i_id_killed,   // instruction in ID is KILLed (branch mispredict / exception)
   input                                           i_id_ex_vecldst,
   input [31:0]                                    i_id_ex_instrn ,
   input                                           i_id_replay,
@@ -1018,6 +1019,16 @@ module tt_vec #(
     .o_result_ooo_exc         (fwrexc_2a)
    );
 
+    logic                                    vdiv_result_valid, vdiv_kill_skip;
+    logic [VLEN-1:0]                         vdiv_result;
+    tt_briscv_pkg::csr_fp_exc                vdiv_result_exc;
+    logic [tt_briscv_pkg::LQ_DEPTH_LOG2-1:0] vdiv_result_lqid;
+    assign vdiv_kill_skip       = i_id_vex_rts & (i_id_vec_autogen.idivop | i_id_vec_autogen.fdivop) & i_id_killed;
+    assign o_vex_mem_lqvld_div  = vdiv_result_valid | vdiv_kill_skip;
+    assign o_vex_mem_lqdata_div = vdiv_kill_skip ? '0 : vdiv_result;
+    assign o_vex_mem_lqexc_div  = vdiv_kill_skip ? '0 : vdiv_result_exc;
+    assign o_vex_mem_lqid_div   = vdiv_kill_skip ? i_id_vec_autogen.ldqid : vdiv_result_lqid;
+
     // Vector division wrapper (empty for now). Wires up decode and returns no result.
     tt_vec_div_unit #(
        .NUM_LANE(VLEN/64),
@@ -1029,7 +1040,9 @@ module tt_vec #(
        .i_reset_n       (i_reset_n),
 
        // Handshake and control from ID stage
-       .i_id_vdiv_ex0_rts (i_id_vex_rts & (i_id_vec_autogen.idivop | i_id_vec_autogen.fdivop)),
+       // A killed div/rem/fdiv/sqrt must not occupy the (multi-hundred-cycle, blocking) divider: its beats are
+       // completed immediately below with a dummy lq write (the lq entry is discarded anyway).
+       .i_id_vdiv_ex0_rts (i_id_vex_rts & (i_id_vec_autogen.idivop | i_id_vec_autogen.fdivop) & ~i_id_killed),
        
        // Operation type decode (from vec_autogen_s)
        .i_idivop        (i_id_vec_autogen.idivop),
@@ -1067,10 +1080,10 @@ module tt_vec #(
        .i_lmul_cnt      (lmul_cnt_0a),
 
        // Outputs towards MEM/LQ (division write port)
-       .o_result_valid  (o_vex_mem_lqvld_div),
-       .o_result        (o_vex_mem_lqdata_div),
-       .o_result_exc    (o_vex_mem_lqexc_div),
-       .o_result_lqid   (o_vex_mem_lqid_div),
+       .o_result_valid  (vdiv_result_valid),
+       .o_result        (vdiv_result),
+       .o_result_exc    (vdiv_result_exc),
+       .o_result_lqid   (vdiv_result_lqid),
 
        // Global busy indicator for ID resource hazard checks
        .o_busy          (o_vex_div_busy)

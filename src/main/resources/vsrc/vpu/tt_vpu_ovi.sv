@@ -644,6 +644,7 @@ module tt_vpu_ovi #(
     // ID Interface
     .o_vex_div_busy        (vex_div_busy),
     .i_id_vex_rts          (id_vex_rts),            
+    .i_id_killed           (id_mem_state == tt_briscv_pkg::KILL),
     .o_vex_id_rtr          (vex_id_rtr),            
     .i_id_ex_vecldst       (id_ex_vecldst),         
     .i_id_ex_instrn        (id_ex_instrn),    

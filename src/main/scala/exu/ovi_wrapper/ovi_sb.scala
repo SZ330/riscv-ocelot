@@ -101,7 +101,7 @@ class OviScoreboard(val SB_SIZE: Int = 32)(implicit p: Parameters) extends BoomM
   // scoreboard interface logic
 
   // io connections
-  io.insert.ready := !full  // insert ready if not full
+  io.insert.ready := !full && (sb_state(tail_ptr) === SBState.INVALID)  // insert ready if not full
   io.remove.ready := !empty // remove ready if not empty
   io.next_sb_id := tail_ptr // next available id is tail for a queue-like structure
   io.remove.uop := sb_uop(io.remove.idx) // expose the "response uop"
@@ -127,7 +127,7 @@ class OviScoreboard(val SB_SIZE: Int = 32)(implicit p: Parameters) extends BoomM
             SBState.KILL_PENDING,
             SBState.DISPATCH
           ) // same cycle enq-kill
-          tail := wrapInc(tail, SB_SIZE)
+          tail := tail + 1.U
         }
       }
 
@@ -176,7 +176,7 @@ class OviScoreboard(val SB_SIZE: Int = 32)(implicit p: Parameters) extends BoomM
     (sb_state(head_ptr) === SBState.INVALID) ||       // to skip invalid entries only
     (io.remove.valid && (io.remove.idx === head_ptr)) // to bypass removed uop in same cycle
   )) {
-    head := wrapInc(head, SB_SIZE)
+    head := head + 1.U
   }
 
   // ============================================================

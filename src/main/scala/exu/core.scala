@@ -1116,7 +1116,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   if (usingVector) {
     // CSR updates
-    csr.io.vector.get.set_vs_dirty := DontCare
+    csr.io.vector.get.set_vs_dirty := (rob.io.commit.arch_valids zip rob.io.commit.uops).map { case (v, u) => v && u.is_vec }.reduce(_ || _)
     // vxsat: the VPU reports saturation at OVI completion (only SENIOR / non-killed instructions complete with
     // data), but architectural vxsat must only change at ROB commit (like fflags). Track it per ROB entry and
     // apply it when the vector uop commits.
@@ -1161,11 +1161,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     // vstart update: a vector memory fault thrown at ROB commit sets vstart to the faulting element; a committing
     // non-trapping vector instruction (not vset*) resets a non-zero vstart. Never speculatively, never on illegal.
     val vec_commit_clr_vstart = (0 until coreWidth).map(w =>
-      rob.io.commit.valids(w) && rob.io.commit.uops(w).uopc === uopVEC).reduce(_||_) && (csr.io.vector.get.vstart =/= 0.U)
-    when (rob.io.com_vstart.valid) {
+      rob.io.commit.valids(w) && (rob.io.commit.uops(w).uopc === uopVEC || rob.io.commit.uops(w).uopc.isOneOf(uopVSETVL, uopVSETVLI, uopVSETIVLI))).reduce(_||_) && (csr.io.vector.get.vstart =/= 0.U)
+    // (CSRFile marks VS dirty on any set_vstart, so a fault at element == current vstart must not rewrite it)
+    when (rob.io.com_vstart.valid && rob.io.com_vstart.bits =/= csr.io.vector.get.vstart) {
       csr.io.vector.get.set_vstart.valid := true.B
       csr.io.vector.get.set_vstart.bits  := rob.io.com_vstart.bits
-    } .elsewhen (vec_commit_clr_vstart) {
+    } .elsewhen (vec_commit_clr_vstart && !rob.io.com_vstart.valid) {
       csr.io.vector.get.set_vstart.valid := true.B
       csr.io.vector.get.set_vstart.bits  := 0.U
     } .otherwise {

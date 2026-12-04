@@ -113,7 +113,9 @@ class VecConfigUnit(implicit p: Parameters) extends BoomModule
   })
 
   val avl_imm = ImmGen(io.req.bits.uop.imm_packed, io.req.bits.uop.ctrl.imm_sel).asUInt
-  val vtype_imm = io.req.bits.uop.imm_packed(19) ## 0.U(xLen.W) ## io.req.bits.uop.imm_packed(15,8)
+  // vsetvli: zimm[10:0] = imm_packed(18,8); vsetivli (inst[31:30]=11): zimm[9:0] = imm_packed(17,8). Keep the reserved
+  // bits so VType.fromUInt sets vill for any non-zero one.
+  val vtype_imm = ((!io.req.bits.uop.imm_packed(19) && io.req.bits.uop.imm_packed(18)) ## io.req.bits.uop.imm_packed(17,8)).pad(xLen)
 
   val vtype_raw = Wire(UInt())
   val avl = Wire(UInt(xLen.W))
@@ -284,9 +286,12 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
     ff_rob_idx := req_queue.io.deq.bits.uop.rob_idx
   }
 
+  // vset* writes vl/vtype in the CSRFile as soon as it fires, so hold it until it is the non-speculative ROB head
+  val config_block = req_queue_uopc_is_config && req_queue.io.deq.bits.uop.rob_idx =/= io.core.rob_head_idx
+
   when(req_queue_uopc_is_vec && !vstart_block && !ff_busy) {
     ovi_wrapper.io.req   <> req_queue.io.deq
-  }.elsewhen(req_queue_uopc_is_config && !ovi_wrapper.io.resp.valid && !ff_busy) {
+  }.elsewhen(req_queue_uopc_is_config && !config_block && !ovi_wrapper.io.resp.valid && !ff_busy) {
     vec_config_unit.io.req <> req_queue.io.deq
   }
 
