@@ -177,14 +177,16 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
    val MemMaskValid = vpu.io.mask_idx_valid
    val MemMaskId    = Cat(vpu.io.mask_idx_last_idx, vpu.io.mask_idx_item)
 
+  val oviWidth   = math.max(512, vLen)
+  val oviMaskWidth = oviWidth / 8
   val MemSyncEnd = WireInit(false.B)
   val MemSbId = WireInit(0.U(5.W))
   val MemVstart = 0.U
   val MemLoadValid = WireInit (false.B)
   val MemSeqId = WireInit(0.U(34.W))
-  val MemLoadData = WireInit(0.U(512.W))
+  val MemLoadData = WireInit(0.U(oviWidth.W))
   val MemReturnMaskValid = WireInit(false.B)
-  val MemReturnMask = WireInit(0.U(64.W))
+  val MemReturnMask = WireInit(0.U(oviMaskWidth.W))
   val MemStoreCredit = WireInit(false.B)
   val MemMaskCredit = WireInit(false.B) 
 
@@ -198,9 +200,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
    Constants Definition
 */  
    val vlsiQDepth = 4
-   val oviWidth   = 512
    val outStandingLSCount = 32
-   val vpuVlen = 256
+   val vpuVlen = vLen
    val vdbDepth = 4
    val vAGenDepth = 4
    val fakeLoadDepth = 8
@@ -635,7 +636,11 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
   
 }
 
-class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN" -> IntParam(vLen))) with HasBlackBoxResource {
+class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map(
+  "VLEN" -> IntParam(vLen),
+  "OVI_DATA_WIDTH" -> IntParam(math.max(512, vLen))
+)) with HasBlackBoxResource {
+  val oviDataWidth = math.max(512, vLen)
   val io = IO(new Bundle {
     val clk = Input(Clock())
     val reset_n = Input(Bool())
@@ -658,7 +663,7 @@ class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN"
     val completed_illegal = Output(Bool())
     val issue_illegal = Output(Bool()) // combinational: the instruction on issue_inst/issue_vcsr is illegal
     val store_valid = Output(Bool())
-    val store_data = Output(UInt(512.W))
+    val store_data = Output(UInt(oviDataWidth.W))
     val store_credit = Input(Bool())
     val memop_sync_end = Input(Bool())
     val memop_sync_start = Output(Bool())
@@ -667,9 +672,9 @@ class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN"
     val debug_wb_vec_wdata = Output(UInt((vLen * 8).W))
     val debug_wb_vec_wmask = Output(UInt(8.W))
     val load_seq_id = Input(UInt(34.W))
-    val load_data = Input(UInt(512.W))
+    val load_data = Input(UInt(oviDataWidth.W))
     val load_valid = Input (Bool())
-    val load_mask = Input(UInt(64.W))
+    val load_mask = Input(UInt((oviDataWidth / 8).W))
     val load_mask_valid = Input (Bool())
     val mem_fault_valid = Input(Bool())
     val mem_fault_sb_id = Input(UInt(5.W))

@@ -70,23 +70,29 @@ module tt_mask_fsm #(
     //   is_indexed <= 0;
   end
 
+  localparam EL_W = $clog2(VLEN/8);
+
   always_comb begin
-    if (i_eew == 2'd0) begin
-      byte_shift = {'0, i_vstart[4:0], 0'b0};
-      start_reg  = {'0, i_vstart[7:5]};
-    end
-    else if (i_eew == 2'd1) begin
-      byte_shift = {'0, i_vstart[3:0], 1'b0};
-      start_reg  = {'0, i_vstart[6:4]};
-    end
-    else if (i_eew == 2'd2) begin
-      byte_shift = {'0, i_vstart[2:0], 2'b0};
-      start_reg  = {'0, i_vstart[5:3]};
-    end
-    else if (i_eew == 2'd3) begin
-      byte_shift = {'0, i_vstart[1:0], 3'b0};
-      start_reg  = {'0, i_vstart[4:2]};
-    end
+    byte_shift = '0;
+    start_reg  = '0;
+    case (i_eew)
+      2'd0: begin
+        byte_shift = ($clog2(VLEN+1))'(i_vstart[EL_W-1:0]);
+        start_reg  = i_vstart >> EL_W;
+      end
+      2'd1: begin
+        byte_shift = ($clog2(VLEN+1))'({i_vstart[EL_W-2:0], 1'b0});
+        start_reg  = i_vstart >> (EL_W - 1);
+      end
+      2'd2: begin
+        byte_shift = ($clog2(VLEN+1))'({i_vstart[EL_W-3:0], 2'b0});
+        start_reg  = i_vstart >> (EL_W - 2);
+      end
+      2'd3: begin
+        byte_shift = ($clog2(VLEN+1))'({i_vstart[EL_W-4:0], 3'b0});
+        start_reg  = i_vstart >> (EL_W - 3);
+      end
+    endcase
   end
 
   assign i_index_shifted = i_index_data >> (byte_shift << 'd3);
@@ -166,14 +172,10 @@ module tt_mask_fsm #(
     case(mask_fsm_state)
       IDLE: begin
         if(!i_is_indexed) begin
-          if((i_vl - i_vstart) <= 64)
-            num_transactions_next = 1;
-          else if ((i_vl - i_vstart) <= 128)
-            num_transactions_next = 2;
-          else if ((i_vl - i_vstart) <= 192)
-            num_transactions_next = 3;
+          if (i_vl > i_vstart)
+            num_transactions_next = (($clog2(VLEN+1)+1)'(i_vl - i_vstart) + 63) >> 6;
           else
-            num_transactions_next = 4;
+            num_transactions_next = 1;
         end
         else begin
           num_transactions_next = (i_vl - i_vstart);

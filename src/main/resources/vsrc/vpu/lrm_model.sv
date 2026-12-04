@@ -1,18 +1,21 @@
-module lrm_model
+module lrm_model #(
+   parameter OVI_DATA_WIDTH = 512,
+   localparam OVI_BYTES = OVI_DATA_WIDTH / 8
+)
 (
-   input  logic         clk,
-   input  logic         reset_n,
-   input  logic         load_valid,
-   input  logic [511:0] load_data,
-   input  logic [ 33:0] load_seq_id,
-   input  logic [  4:0] sb_vd,
-   input  logic [  2:0] stride,     // 0:1, 1:2, 2:4, 3:RSVD, 4:-1, 5:-2, 6:-4, 7:RSVD
-   input  logic [  1:0] eew,        // 0:1B, 1:2B, 2:4B, 3:8B
-   input  logic [  2:0] emul,       // 0:1, 1:2, 2:4, 3:8
-   input  logic [  2:0] load_seg,   // number of segments (0:1, 1:2, 2:3... n:n+1, 7:8)
+   input  logic                      clk,
+   input  logic                      reset_n,
+   input  logic                      load_valid,
+   input  logic [OVI_DATA_WIDTH-1:0] load_data,
+   input  logic [ 33:0]              load_seq_id,
+   input  logic [  4:0]              sb_vd,
+   input  logic [  2:0]              stride,     // 0:1, 1:2, 2:4, 3:RSVD, 4:-1, 5:-2, 6:-4, 7:RSVD
+   input  logic [  1:0]              eew,        // 0:1B, 1:2B, 2:4B, 3:8B
+   input  logic [  2:0]              emul,       // 0:1, 1:2, 2:4, 3:8
+   input  logic [  2:0]              load_seg,   // number of segments (0:1, 1:2, 2:3... n:n+1, 7:8)
 
-   output logic [511:0] packed_data [7:0],
-   output logic [ 63:0] byte_en     [7:0]
+   output logic [OVI_DATA_WIDTH-1:0] packed_data [7:0],
+   output logic [OVI_BYTES-1:0]      byte_en     [7:0]
 );
 
    localparam P1=0;
@@ -37,31 +40,31 @@ module lrm_model
    assign seg_id = (v_reg - sb_vd) >> emul;
    assign segment_packing = (load_seg != 3'h0);
 
-   logic [511:0] post_sign_adj;   // Reverse negative stride
-   logic [511:0] post_off_adj;    // Aligh first element to byte 0
-   logic [511:0] post_stride_adj; // Pack element together
-   logic [511:0] post_id_adj;     // Shift to final position
+   logic [OVI_DATA_WIDTH-1:0] post_sign_adj;   // Reverse negative stride
+   logic [OVI_DATA_WIDTH-1:0] post_off_adj;    // Aligh first element to byte 0
+   logic [OVI_DATA_WIDTH-1:0] post_stride_adj; // Pack element together
+   logic [OVI_DATA_WIDTH-1:0] post_id_adj;     // Shift to final position
 
    // Reverse negative stride
    always_comb begin
       if (stride inside {N1, N2, N4}) begin
          if (eew == 2'h0) begin
-            for (int i=0; i<64; i++) begin
-               post_sign_adj[i*8+:8] = load_data[(63-i)*8+:8];
+            for (int i=0; i<OVI_BYTES; i++) begin
+               post_sign_adj[i*8+:8] = load_data[(OVI_BYTES-1-i)*8+:8];
             end
          end
          else if (eew == 2'h1) begin
-            for (int i=0; i<32; i++) begin
-               post_sign_adj[i*16+:16] = load_data[(31-i)*16+:16];
+            for (int i=0; i<OVI_BYTES/2; i++) begin
+               post_sign_adj[i*16+:16] = load_data[(OVI_BYTES/2-1-i)*16+:16];
             end
          end
          else if (eew == 2'h2) begin
-            for (int i=0; i<16; i++) begin
-               post_sign_adj[i*32+:32] = load_data[(15-i)*32+:32];
+            for (int i=0; i<OVI_BYTES/4; i++) begin
+               post_sign_adj[i*32+:32] = load_data[(OVI_BYTES/4-1-i)*32+:32];
             end
          end else begin
-            for (int i=0; i<8; i++) begin
-               post_sign_adj[i*64+:64] = load_data[(7-i)*64+:64];
+            for (int i=0; i<OVI_BYTES/8; i++) begin
+               post_sign_adj[i*64+:64] = load_data[(OVI_BYTES/8-1-i)*64+:64];
             end
          end
       end else begin
@@ -80,66 +83,66 @@ module lrm_model
    always_comb begin
       if (stride inside {P2, N2} && !segment_packing) begin
          if (eew == 2'h0) begin
-            for (int i=0; i<32; i++) begin
+            for (int i=0; i<OVI_BYTES/2; i++) begin
                post_stride_adj[i*8+:8] = post_off_adj[2*i*8+:8];
             end
-            for (int i=32; i<64; i++) begin
+            for (int i=OVI_BYTES/2; i<OVI_BYTES; i++) begin
                post_stride_adj[i*8+:8] = '0;
             end
          end
          else if (eew == 2'h1) begin
-            for (int i=0; i<16; i++) begin
+            for (int i=0; i<OVI_BYTES/4; i++) begin
                post_stride_adj[i*16+:16] = post_off_adj[2*i*16+:16];
             end
-            for (int i=16; i<32; i++) begin
+            for (int i=OVI_BYTES/4; i<OVI_BYTES/2; i++) begin
                post_stride_adj[i*16+:16] = '0;
             end
          end
          else if (eew == 2'h2) begin
-            for (int i=0; i<8; i++) begin
+            for (int i=0; i<OVI_BYTES/8; i++) begin
                post_stride_adj[i*32+:32] = post_off_adj[2*i*32+:32];
             end
-            for (int i=8; i<16; i++) begin
+            for (int i=OVI_BYTES/8; i<OVI_BYTES/4; i++) begin
                post_stride_adj[i*32+:32] = '0;
             end
          end else begin
-            for (int i=0; i<4; i++) begin
+            for (int i=0; i<OVI_BYTES/16; i++) begin
                post_stride_adj[i*64+:64] = post_off_adj[2*i*64+:64];
             end
-            for (int i=4; i<8; i++) begin
+            for (int i=OVI_BYTES/16; i<OVI_BYTES/8; i++) begin
                post_stride_adj[i*64+:64] = '0;
             end
          end
       end else
       if (stride inside {P4, N4} && !segment_packing) begin
          if (eew == 2'h0) begin
-            for (int i=0; i<16; i++) begin
+            for (int i=0; i<OVI_BYTES/4; i++) begin
                post_stride_adj[i*8+:8] = post_off_adj[4*i*8+:8];
             end
-            for (int i=16; i<64; i++) begin
+            for (int i=OVI_BYTES/4; i<OVI_BYTES; i++) begin
                post_stride_adj[i*8+:8] = '0;
             end
          end
          else if (eew == 2'h1) begin
-            for (int i=0; i<8; i++) begin
+            for (int i=0; i<OVI_BYTES/8; i++) begin
                post_stride_adj[i*16+:16] = post_off_adj[4*i*16+:16];
             end
-            for (int i=8; i<32; i++) begin
+            for (int i=OVI_BYTES/8; i<OVI_BYTES/2; i++) begin
                post_stride_adj[i*16+:16] = '0;
             end
          end
          else if (eew == 2'h2) begin
-            for (int i=0; i<4; i++) begin
+            for (int i=0; i<OVI_BYTES/16; i++) begin
                post_stride_adj[i*32+:32] = post_off_adj[4*i*32+:32];
             end
-            for (int i=4; i<16; i++) begin
+            for (int i=OVI_BYTES/16; i<OVI_BYTES/4; i++) begin
                post_stride_adj[i*32+:32] = '0;
             end
          end else begin
-            for (int i=0; i<2; i++) begin
+            for (int i=0; i<OVI_BYTES/32; i++) begin
                post_stride_adj[i*64+:64] = post_off_adj[4*i*64+:64];
             end
-            for (int i=2; i<8; i++) begin
+            for (int i=OVI_BYTES/32; i<OVI_BYTES/8; i++) begin
                post_stride_adj[i*64+:64] = '0;
             end
          end
@@ -196,28 +199,28 @@ module lrm_model
       // non-segment packing mode: search horizontally along row 0
       else begin
          if (eew == 2'h3) begin
-            for (int i=0; i<8; i++) begin
-               if (i < el_count) begin
+            for (int i=0; i<OVI_BYTES/8; i++) begin
+               if (i < el_count && ((el_id+i)*8 < OVI_BYTES)) begin
                   byte_en[0][(el_id+i)*8+:8] = 8'hff;
                end
             end
          end else
          if (eew == 2'h2) begin
-            for (int i=0; i<16; i++) begin
-               if (i < el_count) begin
+            for (int i=0; i<OVI_BYTES/4; i++) begin
+               if (i < el_count && ((el_id+i)*4 < OVI_BYTES)) begin
                   byte_en[0][(el_id+i)*4+:4] = 4'hf;
                end
             end
          end else
          if (eew == 2'h1) begin
-            for (int i=0; i<32; i++) begin
-               if (i < el_count) begin
+            for (int i=0; i<OVI_BYTES/2; i++) begin
+               if (i < el_count && ((el_id+i)*2 < OVI_BYTES)) begin
                   byte_en[0][(el_id+i)*2+:2] = 2'h3;
                end
             end
          end else begin
-            for (int i=0; i<64; i++) begin
-               if (i < el_count) begin
+            for (int i=0; i<OVI_BYTES; i++) begin
+               if (i < el_count && ((el_id+i) < OVI_BYTES)) begin
                   byte_en[0][(el_id+i)*1+:1] = 1'b1;
                end
             end

@@ -1,7 +1,8 @@
 // See LICENSE.TT for license details.
 // Open Vector Interface wrapper module for Ocelot
 module tt_vpu_ovi #(
-  parameter VLEN = 256
+  parameter VLEN = 256,
+  parameter OVI_DATA_WIDTH = (VLEN > 512) ? VLEN : 512
 ) (
   input  logic clk, reset_n,
 
@@ -26,15 +27,15 @@ module tt_vpu_ovi #(
   output logic        completed_illegal,
   output logic        issue_illegal,
 
-  output logic         store_valid,
-  output logic [511:0] store_data,
-  input  logic         store_credit,
+  output logic                      store_valid,
+  output logic [OVI_DATA_WIDTH-1:0] store_data,
+  input  logic                      store_credit,
 
-  input  logic [33:0]  load_seq_id,
-  input  logic [511:0] load_data,
-  input  logic         load_valid,
-  input  logic [63:0]  load_mask,
-  input  logic         load_mask_valid,
+  input  logic [33:0]                   load_seq_id,
+  input  logic [OVI_DATA_WIDTH-1:0]     load_data,
+  input  logic                          load_valid,
+  input  logic [OVI_DATA_WIDTH/8-1:0]   load_mask,
+  input  logic                          load_mask_valid,
 
   // Vector load memory-fault side-band (from the LSU fault descriptor): elements >= mem_fault_elem (absolute index in
   // units of the load's EEW; segment loads: segment index) of the load with sb_id mem_fault_sb_id are never merged into vd.
@@ -254,9 +255,9 @@ module tt_vpu_ovi #(
 
   logic [63:0] scalar_opnd;
   logic [63:0] scalar_opnd_reg;
-  logic [511:0] packed_load_data;
-  logic [511:0] shifted_load_data [7:0];  // Changed to 8×512-bit
-  logic [63:0]  byte_en           [7:0];  // Changed to 8×64-bit
+  logic [OVI_DATA_WIDTH-1:0]   packed_load_data;
+  logic [OVI_DATA_WIDTH-1:0]   shifted_load_data [7:0];  // 8 x OVI_DATA_WIDTH
+  logic [OVI_DATA_WIDTH/8-1:0] byte_en           [7:0];  // 8 x (OVI_DATA_WIDTH/8)
   logic [4:0]   sb_vd;
   logic [2:0]   sb_ldb_start;
   logic [1:0]   sb_data_size;
@@ -370,11 +371,11 @@ module tt_vpu_ovi #(
   assign ocelot_read_req = read_issue_illegal ? illegal_consume : id_read_req;
 
   tt_briscv_pkg::csr_t csr_de0, csr_ex0;
-  assign csr_de0.v_vl    = read_issue_vcsr[$clog2(VLEN+1)-1+14:14];
+  assign csr_de0.v_vl    = ($bits(csr_de0.v_vl))'(read_issue_vcsr[$clog2(VLEN+1)-1+14:14]);
   assign csr_de0.v_vsew  = read_issue_vcsr[38:36];
   assign csr_de0.v_lmul  = {read_issue_vcsr_lmulb2, read_issue_vcsr[35:34]};
   assign csr_de0.v_vxrm  = read_issue_vcsr[30:29];
-  assign csr_de0.v_vstart= read_issue_vcsr[$clog2(VLEN+1)-1:0]; // [13:0]
+  assign csr_de0.v_vstart= ($bits(csr_de0.v_vstart))'(read_issue_vcsr[$clog2(VLEN+1)-1:0]); // [13:0]
   assign csr_de0.frm     = read_issue_vcsr[33:31];
 
   // ID -> LQ (ROB) signals
@@ -743,9 +744,9 @@ tt_lq #(
   .i_skidbuf_lqvld_1c(ex_mem_lqvld_1c),
   .i_skidbuf_lqsz_1c(ex_mem_payload.mem_sz[2:0]),
   .i_skidbuf_lqaddr_1c(ex_mem_payload.mem_addr[$clog2(VLEN/8)-1:0]),
-  .i_skidbuf_lqmask_1c(ex_mem_payload.vecldst_byte_mask),
+  .i_skidbuf_lqmask_1c(ex_mem_payload.vecldst_byte_mask[VLEN/8-1:0]),
   .i_skidbuf_lqvecld128_1c(ex_mem_payload.vecldst_128),
-  .i_skidbuf_lqdata_1c(ex_mem_payload.mem_store_data),
+  .i_skidbuf_lqdata_1c(ex_mem_payload.mem_store_data[VLEN-1:0]),
   .i_skidbuf_lqid_1c(ex_mem_lqid_1c),
 
   // EX 2 cycle signals
@@ -960,7 +961,9 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     end
   end
 
-  tt_scoreboard_ovi scoreboard (
+  tt_scoreboard_ovi #(
+    .VLEN(VLEN)
+  ) scoreboard (
     .clk(clk),
     .reset_n(reset_n),
     .i_issue_valid(issue_valid),
@@ -1095,7 +1098,9 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
   end
   assign scalar_opnd = (id_read_req && read_valid && !read_issue_illegal) ? read_issue_scalar_opnd : scalar_opnd_reg;
 
-  lrm_model lrm (
+  lrm_model #(
+    .OVI_DATA_WIDTH(OVI_DATA_WIDTH)
+  ) lrm (
     .clk(clk),
     .reset_n(reset_n),
     .load_valid(load_valid),
@@ -1190,18 +1195,19 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     end
   end
 
-  logic         store_valid_nxt;
-  logic [511:0] store_data_nxt;
+  logic                      store_valid_nxt;
+  logic [OVI_DATA_WIDTH-1:0] store_data_nxt;
 
   // ========= Store Buffer =========
   
-  logic         store_buffer_ready;
-  logic         store_buffer_valid;
-  logic [511:0] store_buffer_data;
+  logic                      store_buffer_ready;
+  logic                      store_buffer_valid;
+  logic [OVI_DATA_WIDTH-1:0] store_buffer_data;
   
   tt_store_buffer #(
     .VLEN(VLEN),
-    .CREDITS(STORE_CREDITS)
+    .CREDITS(STORE_CREDITS),
+    .OVI_DATA_WIDTH(OVI_DATA_WIDTH)
   ) store_buffer (
     .clock(clk),
     .reset_n(reset_n),
@@ -1215,10 +1221,10 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     // Raw inputs (what the buffer expects)
     .enq_sb_id(id_sb_id),                  // Scoreboard ID
     .enq_instrn(id_ex_instrn),             // Raw instruction
-    .enq_vtype_vl({3'b0, csr_ex0.v_vl}),   // VL from CSR (padded to 12 bits)
+    .enq_vtype_vl(12'(csr_ex0.v_vl)),      // VL from CSR (padded to 12 bits)
     .enq_vtype_vsew(csr_ex0.v_vsew),       // SEW from CSR  
     .enq_vtype_vlmul(csr_ex0.v_lmul),      // LMUL from CSR
-    .enq_vstart({3'b0, csr_ex0.v_vstart}),        // VSTART from CSR
+    .enq_vstart(12'(csr_ex0.v_vstart)),    // VSTART from CSR
     .enq_data(vs3_rddata),                 // Store data from VRF
     
     // Outputs
@@ -1246,8 +1252,8 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     .i_index_data_valid(id_ex_units_rts && ex_id_rtr),
     .i_last_index(id_ex_last),
     .o_draining_mask_idx(mask_fsm_stall),
-    .i_vl(csr_ex0.v_vl),
-    .i_vstart(csr_ex0.v_vstart),
+    .i_vl(csr_ex0.v_vl[$clog2(VLEN+1)-1:0]),
+    .i_vstart(csr_ex0.v_vstart[$clog2(VLEN+1)-1:0]),
     .i_eew(index_size),
     .i_mask_idx_credit(mask_idx_credit),
     .o_mask_idx_item(mask_idx_item),

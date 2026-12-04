@@ -1,4 +1,6 @@
-module tt_scoreboard_ovi(
+module tt_scoreboard_ovi #(
+  parameter VLEN = 256
+) (
 
   input  logic        clk,
   input  logic        reset_n,
@@ -68,10 +70,10 @@ module tt_scoreboard_ovi(
   output logic        o_completed_vxsat,
   output logic [63:0] o_completed_dest_reg,
 
-  input  logic [2047:0] i_debug_commit_data,
-  input  logic [7:0]    i_debug_commit_mask,
-  output logic [2047:0] o_debug_commit_data,
-  output logic [7:0]    o_debug_commit_mask
+  input  logic [VLEN*8-1:0] i_debug_commit_data,
+  input  logic [7:0]        i_debug_commit_mask,
+  output logic [VLEN*8-1:0] o_debug_commit_data,
+  output logic [7:0]        o_debug_commit_mask
 );
 
   typedef struct packed {
@@ -91,7 +93,7 @@ module tt_scoreboard_ovi(
     logic           got_last_alloc;
     logic [4:0]     fflags;
     logic           vxsat; // OR of committed-iteration saturation flags
-    logic [2047:0]  debug_commit_data;
+    logic [VLEN*8-1:0] debug_commit_data;
     logic [7:0]     debug_commit_mask;
   } scoreboard_entry;
 

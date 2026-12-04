@@ -618,7 +618,7 @@ if (INCL_VEC == 1) begin: GenInclVec
          vecld_addr  = vecld_128 ? lq_data[LD_DATA_WIDTH_BITS+:$clog2(VLEN/8)] : '0;   
    
          // Byte mask (1 implies byte is masked)
-         vec_load_vrf_wrdata_byten = vecld_128 ? 32'hffff_ffff :
+         vec_load_vrf_wrdata_byten = vecld_128 ? {VLEN/8{1'b1}} :
                                                  ((vecld_sz[1:0] == 2'h3 ? 'hff :
                                                    vecld_sz[1:0] == 2'h2 ? 'hf  :
                                                    vecld_sz[1:0] == 2'h1 ? 'h3  :

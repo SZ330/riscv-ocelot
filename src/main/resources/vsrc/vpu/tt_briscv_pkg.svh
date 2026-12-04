@@ -31,6 +31,7 @@ package tt_briscv_pkg;
 localparam ACTUAL_LQ_DEPTH = 8;
 
 localparam VLEN=256;
+localparam MAX_VLEN=2048;
 localparam ADDRWIDTH=40;
 
 `ifdef SIM
@@ -52,30 +53,30 @@ localparam ADDRWIDTH=40;
       logic [LQ_DEPTH_LOG2-1:0]  mem_lqid;
       logic [2:0] 		 mem_sz;
       logic [31:0]               mem_alu_result;
-      logic [VLEN-1:0]           mem_store_data;
-      logic                      mem_tx_valid;
-      logic                      mem_lq_valid;
-      logic 	                 mem_load;
-      logic 	                 mem_store;
-      logic 	                 mem_amo;
-      logic [4:0]                mem_amotype;
-      logic 	                 mem_fence;
-      logic 	                 mem_ordered;
-      logic [ADDRWIDTH-1:0]      mem_addr;
-      logic [7:0]                mem_byten;
-      logic 	                 vecldst_vld;
-      logic                      vecldst_128;
-      logic [$clog2(VLEN/8)-1:0] vecldst_idx;
-      logic                      vecldst_idx_last;
-      logic [VLEN/8-1:0]         vecldst_byte_mask;
+      logic [MAX_VLEN-1:0]           mem_store_data;
+      logic                          mem_tx_valid;
+      logic                          mem_lq_valid;
+      logic                          mem_load;
+      logic                          mem_store;
+      logic                          mem_amo;
+      logic [4:0]                    mem_amotype;
+      logic                          mem_fence;
+      logic                          mem_ordered;
+      logic [ADDRWIDTH-1:0]          mem_addr;
+      logic [7:0]                    mem_byten;
+      logic                          vecldst_vld;
+      logic                          vecldst_128;
+      logic [$clog2(MAX_VLEN/8)-1:0] vecldst_idx;
+      logic                          vecldst_idx_last;
+      logic [MAX_VLEN/8-1:0]         vecldst_byte_mask;
    } mem_skidbuf_s;
 
    typedef struct packed {
       logic [2:0] v_vsew;
       logic [2:0] v_lmul;
       logic [1:0] v_vxrm;
-      logic [$clog2(VLEN+1)-1:0] v_vl;
-      logic [$clog2(VLEN+1)-1:0] v_vstart;
+      logic [$clog2(MAX_VLEN+1)-1:0] v_vl;
+      logic [$clog2(MAX_VLEN+1)-1:0] v_vstart;
       logic [2:0] frm;
    } csr_t;
 

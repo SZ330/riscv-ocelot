@@ -57,7 +57,7 @@ module tt_vec_div_unit
    input  logic          [VLEN-1:0]       i_vm0,       // mask register
    input  logic [1:0]                     i_sew,       // element width: 00=8b, 01=16b, 10=32b, 11=64b
    input  logic [2:0]                     i_lmul,      // length multiplier
-   input  logic [7:0]                     i_vl,        // vector length
+   input  logic [$clog2(VLEN+1)-1:0]      i_vl,        // vector length
    input  logic [$clog2(VLEN+1)-1:0]      i_vstart,    // vector start (elements < vstart are prestart: vd unchanged, no fflags)
    input  logic                           i_vta,       // vector tail agnostic
    input  logic                           i_vma,       // vector mask agnostic
@@ -312,7 +312,7 @@ module tt_vec_div_unit
    
    // Integer division context storage (preserved during multi-cycle operation)
    logic [tt_briscv_pkg::LQ_DEPTH_LOG2-1:0] stored_ldqid;
-   logic [7:0] stored_vl;
+   logic [$clog2(VLEN+1)-1:0] stored_vl;
    logic [$clog2(VLEN+1)-1:0] stored_vstart;
    logic [2:0] stored_frm;  // frm latched at instruction start (#30)
    logic [2:0] stored_lmul_cnt;
@@ -832,7 +832,7 @@ module tt_vec_div_unit
    // Context selection for mask/VL calculations
    logic use_stored_context;
    logic [1:0] sel_sew;
-   logic [7:0] sel_vl;
+   logic [$clog2(VLEN+1)-1:0] sel_vl;
    logic [2:0] sel_lmul_cnt;
    logic [VLEN-1:0] sel_vm0;
    
@@ -850,12 +850,12 @@ module tt_vec_div_unit
    assign sel_is_vector_scalar = use_stored_context ? stored_is_vector_scalar : is_vector_scalar;
    assign sel_idivop = use_stored_context ? stored_idivop : i_idivop;
    
-   logic [2:0] log2_elements_per_reg; // log2(elements_per_reg) = log2(VLEN) - log2(SEW)
-   assign log2_elements_per_reg = $clog2(VLEN) - (3 + sel_sew);
+   logic [3:0] log2_elements_per_reg; // log2(elements_per_reg) = log2(VLEN) - log2(SEW)
+   assign log2_elements_per_reg = 4'($clog2(VLEN)) - (4'd3 + {2'b0, sel_sew});
    // Mask extraction and merging logic
    logic [VLEN/8-1:0] active_mask;  // Mask for current register slice
-   logic [7:0] mask_base_offset;
-   assign mask_base_offset = sel_lmul_cnt << log2_elements_per_reg;
+   logic [$clog2(VLEN+1)-1:0] mask_base_offset;
+   assign mask_base_offset = ($clog2(VLEN+1))'(sel_lmul_cnt) << log2_elements_per_reg;
    
    // Extract appropriate mask slice based on SEW and LMUL_CNT
    always_comb begin
@@ -896,19 +896,16 @@ module tt_vec_div_unit
    
    // Vector length mask for tail agnostic behavior
    logic [VLEN/8-1:0] vl_mask;
-   logic [7:0] effective_vl;  // VL for this LMUL iteration
+   logic [$clog2(VLEN+1)-1:0] effective_vl;  // VL for this LMUL iteration
    
    always_comb begin
-      // Calculate log2(elements_per_reg) = log2(VLEN) - sel_sew
-      // log2(VLEN=256) = 8, sel_sew: 00=3, 01=4, 10=5, 11=6 (log2 of SEW)
-      
       // Calculate effective VL for this LMUL iteration using shifts
       // effective_vl = vl - (elements_per_reg * lmul_cnt) 
       //              = vl - (lmul_cnt << log2_elements_per_reg)
-      if (sel_vl > (sel_lmul_cnt << log2_elements_per_reg)) begin
-         effective_vl = sel_vl - (sel_lmul_cnt << log2_elements_per_reg);
+      if (sel_vl > mask_base_offset) begin
+         effective_vl = sel_vl - mask_base_offset;
       end else begin
-         effective_vl = 8'b0;  // No active elements in this iteration
+         effective_vl = '0;  // No active elements in this iteration
       end
       
       // Generate VL mask based on effective VL

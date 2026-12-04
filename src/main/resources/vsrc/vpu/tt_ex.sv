@@ -259,7 +259,8 @@ always_comb begin
         ex_vecldst_store_val_fn     = '0;
       end
    endcase
-   ex_mem_payload_fn.mem_store_data =  ex_mem_payload.mem_store ? ex_vecldst_store_val_fn : ex_vs3_reg;
+   ex_mem_payload_fn.mem_store_data = '0;
+   ex_mem_payload_fn.mem_store_data[VLEN-1:0] = ex_mem_payload.mem_store ? ex_vecldst_store_val_fn : ex_vs3_reg;
 end   
    
 // I think that in this code, ldst_mask refers to vlm/vsm (not vl/vs v3 x6 v2 v0.t)
@@ -415,14 +416,13 @@ assign ex_mem_payload.vecldst_128 = 1'b1; // ex_type_vecldst & ex_vecldst_autoge
 assign ex_mem_payload.mem_amo     = 1'b0;
 assign ex_mem_payload.mem_amotype = ex_instrn[31:27];
    
-assign ex_mem_payload.vecldst_idx = (ex_vecldst_elem_count + ex_vs3_base[$clog2(VLEN/8)+2:3]);
+assign ex_mem_payload.vecldst_idx = ($clog2(tt_briscv_pkg::MAX_VLEN/8))'(ex_vecldst_elem_count + ex_vs3_base[$clog2(VLEN/8)+2:3]);
 assign ex_mem_payload.vecldst_idx_last = '0;   
 
 // This is byte mask   
 always_comb begin
-  if (!ex_type_vecldst) begin
-    ex_mem_payload.vecldst_byte_mask = '0;
-  end else begin
+  ex_mem_payload.vecldst_byte_mask = '0;
+  if (ex_type_vecldst) begin
     for (int i = 0; i < VLEN/8; i++) begin
       unique case (ex_vecldst_data_eew[1:0])
         2'h0: ex_mem_payload.vecldst_byte_mask[i] = ex_vecldst_iter_mask[i/1];
@@ -434,7 +434,7 @@ always_comb begin
   end
 end
     
-assign ex_mem_payload.mem_store_data = ex_store_val_fn;
+assign ex_mem_payload.mem_store_data = (tt_briscv_pkg::MAX_VLEN)'(ex_store_val_fn);
 assign ex_mem_payload.mem_alu_result[31:0] =  '0;
 
 assign ex_mem_payload.mem_tx_valid = 1'b0;

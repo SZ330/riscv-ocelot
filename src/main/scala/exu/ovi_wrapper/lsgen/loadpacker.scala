@@ -58,7 +58,7 @@ extends Module with VecLSGenConstants {
       val debug_vl_constraint = Output(UInt(CTR_WIDTH.W))
       val debug_sb_id = Output(UInt(5.W))
       val debug_base_v_reg = Output(UInt(5.W))
-      val debug_vl = Output(UInt(9.W))
+      val debug_vl = Output(UInt(VL_W.W))
       val debug_eew_enc = Output(UInt(EEW_ENC_W.W))
       val debug_emul_enc = Output(UInt(EMUL_ENC_W.W))
       val debug_stride_enc = Output(UInt(STRIDE_ENC_W.W))

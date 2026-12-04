@@ -563,7 +563,10 @@ module tt_vec #(
                                           lmul_1a == 3'b111 ? {'0, {VLEN/16{1'b1}}} : // 1/2
                                                                    {VLEN/8 {1'b1}}   )
                                        & (vm0_muxed_1a  | {VLEN/8{mask_only_instrn_1a & wrmask_1a}})
-                                       & ({VLEN/8{1'b1}} >> ({|vsew_1a[1:0],3'b000} + {1'b0,vsew_1a[1],2'b00})) //shift by 8 (01 or 10) + shift by 4 for (10)
+                                       & (vsew_1a[1:0] == 2'b00 ? {VLEN/8{1'b1}}        :
+                                          vsew_1a[1:0] == 2'b01 ? {'0, {VLEN/16{1'b1}}} :
+                                          vsew_1a[1:0] == 2'b10 ? {'0, {VLEN/32{1'b1}}} :
+                                                                  {'0, {VLEN/64{1'b1}}} )
                                        & vl_muxed_1a;
  
    always_comb
@@ -1062,8 +1065,8 @@ module tt_vec #(
        .i_vm0           (vm0_0a),
        .i_sew           (i_csr.v_vsew[1:0]),
        .i_lmul          (i_csr.v_lmul[2:0]),
-       .i_vl            (i_csr.v_vl[7:0]),
-       .i_vstart        (i_csr.v_vstart),
+       .i_vl            (i_csr.v_vl[$clog2(VLEN+1)-1:0]),
+       .i_vstart        (i_csr.v_vstart[$clog2(VLEN+1)-1:0]),
        .i_vs1           (i_id_ex_instrn[19:15]),
        .i_vta           (1'b0),  // TODO: Connect to vtype.vta when available (0=undisturbed, 1=agnostic)
        .i_vma           (1'b0),  // TODO: Connect to vtype.vma when available (0=undisturbed, 1=agnostic)

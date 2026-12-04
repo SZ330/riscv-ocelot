@@ -4,7 +4,8 @@
 // eg for EMUL=2, SEG=2, V_REG=2: v2, v3, v4, v5 (NOT v2, v4, v3, v5)
 module tt_store_buffer #(
    parameter VLEN = 256,
-  parameter CREDITS = 1
+  parameter CREDITS = 1,
+  parameter OVI_DATA_WIDTH = (VLEN > 512) ? VLEN : 512
 ) (
   // clock and reset
   input  logic                  clock,
@@ -24,9 +25,9 @@ module tt_store_buffer #(
   input  logic [VLEN-1:0]        enq_data,
 
   // To OVI (uses credit system)
-  input  logic                   return_credit,
-  output logic                   store_valid,
-  output logic [511:0]           store_data
+  input  logic                       return_credit,
+  output logic                       store_valid,
+  output logic [OVI_DATA_WIDTH-1:0]  store_data
 );
 
   // ========= DECLARATIONS =========
@@ -86,8 +87,8 @@ module tt_store_buffer #(
   logic [VLEN-1:0] buffer_data_vec  [7:0]; // vector of buffer data
   logic            buffer_valid_vec [7:0]; // vector of buffer valid
 
-  logic [511:0] el_packed_data,    // packed data from packers
-                vreg_packed_data;
+  logic [OVI_DATA_WIDTH-1:0] el_packed_data,    // packed data from packers
+                             vreg_packed_data;
   logic         el_packed_valid,   // valid from packers
                 vreg_packed_valid;
 
@@ -103,7 +104,8 @@ module tt_store_buffer #(
   end
 
   store_element_packer #(
-    .VLEN(VLEN)
+    .VLEN(VLEN),
+    .OVI_DATA_WIDTH(OVI_DATA_WIDTH)
   ) element_packer (
     .eew(buffer[rd_ptr].eew),
     .emul(buffer[rd_ptr].emul),
@@ -117,7 +119,8 @@ module tt_store_buffer #(
   );
 
   store_vreg_packer #(
-    .VLEN(VLEN)
+    .VLEN(VLEN),
+    .OVI_DATA_WIDTH(OVI_DATA_WIDTH)
   ) vreg_packer (
     .emul(buffer[rd_ptr].emul),
     .start_entry(rd_ptr),
@@ -243,7 +246,7 @@ module tt_store_buffer #(
       // vreg mode: this are the entries used in vreg packer (immideate entries upto emul)
       end else begin
         deq_ptrs[idx]       = 3'(rd_ptr + idx); // wrap overflow
-        deq_ptrs_valid[idx] = (idx < (512/VLEN)) && (idx < (4'b1 << buffer[rd_ptr].emul));
+        deq_ptrs_valid[idx] = (idx < (OVI_DATA_WIDTH/VLEN)) && (idx < (4'b1 << buffer[rd_ptr].emul));
       end
     end
   end
@@ -333,7 +336,8 @@ module tt_store_buffer #(
   // ========= DEBUG =========
 
   store_buffer_debug #(
-    .VLEN(VLEN)
+    .VLEN(VLEN),
+    .OVI_DATA_WIDTH(OVI_DATA_WIDTH)
   ) debug_module (
     .clock(clock),
     .reset_n(reset_n),
@@ -358,7 +362,8 @@ endmodule
 
 // Segment data extraction and packing module (LRM-style)
 module store_element_packer #(
-   parameter VLEN = 256
+   parameter VLEN = 256,
+   parameter OVI_DATA_WIDTH = (VLEN > 512) ? VLEN : 512
 ) (
   // Configuration inputs
   input  logic [2:0]              eew,         // Element width (log2)
@@ -371,8 +376,8 @@ module store_element_packer #(
   input  logic                    buffer_valid [7:0],
    
   // data output
-  output logic [511:0]            packed_data,
-  output logic                    packed_valid
+  output logic [OVI_DATA_WIDTH-1:0] packed_data,
+  output logic                      packed_valid
 );
 
   // Internal signals
@@ -426,25 +431,26 @@ endmodule
 
 
 
-// Elements lie across multiple vregs, pack them into 512 bits
+// Elements lie across multiple vregs, pack them into OVI_DATA_WIDTH bits
 module store_vreg_packer #(
-  parameter VLEN = 256
+  parameter VLEN = 256,
+  parameter OVI_DATA_WIDTH = (VLEN > 512) ? VLEN : 512
 ) (
   // Configuration inputs
-  input  logic [2:0]      emul,
-  input  logic [2:0]      start_entry,
+  input  logic [2:0]                emul,
+  input  logic [2:0]                start_entry,
   // Buffer data inputs
-  input  logic [VLEN-1:0] buffer_data  [7:0],
-  input  logic            buffer_valid [7:0],
+  input  logic [VLEN-1:0]           buffer_data  [7:0],
+  input  logic                      buffer_valid [7:0],
   
   // data output
-  output logic [511:0]    packed_data,
-  output logic            packed_valid
+  output logic [OVI_DATA_WIDTH-1:0] packed_data,
+  output logic                      packed_valid
 );
 
   always_comb begin
     packed_valid = 1'b1;
-    for (int i = 0; i < 512/VLEN; i += 1) begin
+    for (int i = 0; i < OVI_DATA_WIDTH/VLEN; i += 1) begin
       if (i < (4'b1 << emul))
         packed_valid &= buffer_valid[3'(start_entry + i)];
     end
@@ -453,7 +459,7 @@ module store_vreg_packer #(
   // just pack all the consecutive vregs into the packed data
   always_comb begin
     packed_data = '0;
-    for (int i = 0; i < 512/VLEN; i += 1) begin
+    for (int i = 0; i < OVI_DATA_WIDTH/VLEN; i += 1) begin
       packed_data[i*VLEN +: VLEN] = buffer_data[3'(start_entry + i)];
     end
   end
@@ -545,15 +551,15 @@ module store_buffer_dec #(
       5'b00110: vl_whole = VLEN >> 4;  // 32-bit: 2*VLEN/32
       5'b00111: vl_whole = VLEN >> 5;  // 64-bit: 2*VLEN/64
       // nf=3 (4 registers)
-      5'b01100: vl_whole = VLEN;       // 8-bit:  4*VLEN/8
-      5'b01101: vl_whole = VLEN >> 1;  // 16-bit: 4*VLEN/16
-      5'b01110: vl_whole = VLEN >> 2;  // 32-bit: 4*VLEN/32
-      5'b01111: vl_whole = VLEN >> 3;  // 64-bit: 4*VLEN/64
+      5'b01100: vl_whole = 12'(VLEN >> 1);  // 8-bit:  4*VLEN/8
+      5'b01101: vl_whole = 12'(VLEN >> 2);  // 16-bit: 4*VLEN/16
+      5'b01110: vl_whole = 12'(VLEN >> 3);  // 32-bit: 4*VLEN/32
+      5'b01111: vl_whole = 12'(VLEN >> 4);  // 64-bit: 4*VLEN/64
       // nf=7 (8 registers)
-      5'b11100: vl_whole = VLEN << 1;  // 8-bit:  8*VLEN/8
-      5'b11101: vl_whole = VLEN;       // 16-bit: 8*VLEN/16
-      5'b11110: vl_whole = VLEN >> 1;  // 32-bit: 8*VLEN/32
-      5'b11111: vl_whole = VLEN >> 2;  // 64-bit: 8*VLEN/64
+      5'b11100: vl_whole = 12'(VLEN);       // 8-bit:  8*VLEN/8
+      5'b11101: vl_whole = 12'(VLEN >> 1);  // 16-bit: 8*VLEN/16
+      5'b11110: vl_whole = 12'(VLEN >> 2);  // 32-bit: 8*VLEN/32
+      5'b11111: vl_whole = 12'(VLEN >> 3);  // 64-bit: 8*VLEN/64
       default:  vl_whole = 12'd0;
     endcase
   end
@@ -607,7 +613,8 @@ endmodule
 
 // simply for assertions
 module store_buffer_debug #(
-  parameter VLEN = 256
+  parameter VLEN = 256,
+  parameter OVI_DATA_WIDTH = (VLEN > 512) ? VLEN : 512
 ) (
   input  logic                  clock,
   input  logic                  reset_n,
@@ -625,7 +632,7 @@ module store_buffer_debug #(
 
   input  logic                   return_credit,
   input  logic                   store_valid, // OUTPUT
-  input  logic [511:0]           store_data // OUTPUT
+  input  logic [OVI_DATA_WIDTH-1:0] store_data // OUTPUT
 );
 
   // ========= DECLARATIONS =========
