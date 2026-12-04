@@ -92,9 +92,8 @@ extends BoomModule with VecLSGenConstants {
   val rs2_data     = io.in.req.req.rs2_data
   val vtype_vl     = io.in.req.vconfig.vl
   val vtype_vstart = io.in.req.vstart
-  val vtype_vlmul  = Mux(io.in.req.vconfig.vtype.vlmul_sign, // dealing with fractional LMUL
-                         -io.in.req.vconfig.vtype.vlmul_mag(1,0).asTypeOf(UInt(3.W)),
-                          io.in.req.vconfig.vtype.vlmul_mag(1,0).asTypeOf(UInt(3.W)))
+  // vlmul[2:0] is already the 3-bit two's-complement log2(LMUL) (111 = mf2 = -1, 101 = mf8 = -3); do not negate the magnitude
+  val vtype_vlmul  = Cat(io.in.req.vconfig.vtype.vlmul_sign, io.in.req.vconfig.vtype.vlmul_mag)
   val vtype_vsew   = io.in.req.vconfig.vtype.vsew
 
   // ========= Instruction Fields ========

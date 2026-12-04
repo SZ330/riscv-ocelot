@@ -247,9 +247,14 @@ extends Module with VecLSGenConstants {
   }
 
 
+  // negative stride: -(segment base - seg_id) in EEWs, evaluated in (width-expanding) signed arithmetic so that
+  // seg_id > segment base (e.g. 2nd field of segment 0) yields +seg_id instead of wrapping modulo 2^N
+  def neg_stride_off(ctr: UInt, seg_id: UInt): SInt =
+    ((seg_id.zext -& (ctr & ~((1.U << seg_mask_width) - 1.U)).zext) << eew_enc)
+
   val addr_off = (Mux(
     stride_dir,
-    -(((EEW_CTR & ~((1.U<<seg_mask_width)-1.U)) - split_ctr(EEW_CTR).seg_id) << eew_enc).asSInt, // negate everything except the seg_id (have to double negate because of type issues)
+    neg_stride_off(EEW_CTR, split_ctr(EEW_CTR).seg_id),
     ((EEW_CTR) << eew_enc).asSInt
   ))
 
@@ -278,7 +283,7 @@ extends Module with VecLSGenConstants {
   val first_seg_id = (first_ctr >> seg_mask_off) & ((1.U << seg_mask_width) - 1.U)
   val first_addr_off = Mux(
     stride_dir,
-    -(((first_ctr & ~((1.U << seg_mask_width) - 1.U)) - first_seg_id) << eew_enc).asSInt,
+    neg_stride_off(first_ctr, first_seg_id),
     ((first_ctr) << eew_enc).asSInt
   )
   io.load_packet.bits.elem_idx := (first_ctr >> el_mask_off)

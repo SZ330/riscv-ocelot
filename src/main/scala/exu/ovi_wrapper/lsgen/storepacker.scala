@@ -132,9 +132,13 @@ extends Module with VecLSGenConstants {
   io.vdb_data.read_all   := Mux(vdb_ready, (state === State.PACKING) && (vl_constraint_met || (use_seg_constraint && seg_constraint_met)), false.B) // last packet
   io.gen_active          := (state === State.PACKING) || (state === State.VSTART_HANDLING)
 
+  // negative stride: -(segment base - seg_id) in EEWs, evaluated in (width-expanding) signed arithmetic so that
+  // seg_id > segment base (e.g. 2nd field of segment 0) yields +seg_id instead of wrapping modulo 2^N
+  val neg_seg_base = (EEW_CTR & ~((1.U<<seg_mask_width)-1.U)).zext
+  val neg_seg_id   = (EEW_CTR & ((1.U<<seg_mask_width)-1.U)).zext
   val addr_off = (Mux(
     stride_dir,
-    -(((EEW_CTR & ~((1.U<<seg_mask_width)-1.U)) - (EEW_CTR & ((1.U<<seg_mask_width)-1.U))) << eew_enc).asSInt, // negate everything except the seg_id (have to double negate because of type issues)
+    ((neg_seg_id -& neg_seg_base) << eew_enc),
      ((EEW_CTR) << eew_enc).asSInt
   ))
   

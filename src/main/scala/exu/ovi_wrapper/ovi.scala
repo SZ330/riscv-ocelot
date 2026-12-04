@@ -209,6 +209,12 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
    val byteVreg = vpuVlen / 8
    val byteDmem = lsuDmemWidth / 8
    val addrBreak = log2Ceil(lsuDmemWidth/8)
+   // Fold addr[63:vaddrBits] into bit vaddrBits exactly like the scalar AGU (functional-unit.scala), so that
+   // non-canonical addresses stay non-canonical (-> page / access fault) instead of silently aliasing low memory.
+   def foldVaddr(addr64: UInt): UInt = {
+     val ea_sign = Mux(addr64(vaddrBits-1), ~addr64(63, vaddrBits) === 0.U, addr64(63, vaddrBits) =/= 0.U)
+     Cat(ea_sign, addr64(vaddrBits-1, 0))
+   }
 
 /*
   vLSIQ start
@@ -451,7 +457,7 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     io.vGenIO.req.bits.uop.mem_size := addrBreak.U  // For loads: use DMEM width
     io.vGenIO.req.bits.data := 0.U  // Loads don't send data
     io.vGenIO.req.bits.last := loadGen.io.load_packet.bits.last
-    io.vGenIO.req.bits.addr := Cat(loadGen.io.load_packet.bits.addr(39, addrBreak), 0.U(addrBreak.W))  // Crop lower address bits for loads
+    io.vGenIO.req.bits.addr := Cat(foldVaddr(loadGen.io.load_packet.bits.addr)(vaddrBits, addrBreak), 0.U(addrBreak.W))  // Crop lower address bits for loads, keep the folded sign bit
     io.vGenIO.req.bits.predicated := false.B
     io.vGenIO.req.bits.fflags.valid := false.B
     io.vGenIO.req.bits.mxcpt.valid := false.B
@@ -479,7 +485,7 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     io.vGenIO.req.bits.uop.mem_size := storeGen.io.store_packet.bits.mem_size  // For stores: use actual memory operation size
     io.vGenIO.req.bits.data := storeGen.io.store_packet.bits.data
     io.vGenIO.req.bits.last := storeGen.io.store_packet.bits.last
-    io.vGenIO.req.bits.addr := storeGen.io.store_packet.bits.addr  // For stores: use full address
+    io.vGenIO.req.bits.addr := foldVaddr(storeGen.io.store_packet.bits.addr)  // For stores: use full (folded) address
     io.vGenIO.req.bits.predicated := false.B
     io.vGenIO.req.bits.fflags.valid := false.B
     io.vGenIO.req.bits.mxcpt.valid := false.B
