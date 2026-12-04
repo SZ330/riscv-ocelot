@@ -106,7 +106,7 @@ class WithBoomDebugHarness extends Config((site, here, up) => {
 class WithVector(coreWidth: Int = 1, vLen: Int = 256) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => 
-      require(vLen >= 256 && vLen <= 2048 && (vLen & (vLen - 1)) == 0, s"WithVector: unsupported vLen=$vLen (must be power of 2 in 256..2048)")
+      require(vLen >= 128 && vLen <= 2048 && (vLen & (vLen - 1)) == 0, s"WithVector: unsupported vLen=$vLen (must be power of 2 in 128..2048)")
       // Extract rowBits from DCacheParams
       val rowBits = tp.tileParams.dcache.map(_.rowBits).getOrElse(0)
       tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
