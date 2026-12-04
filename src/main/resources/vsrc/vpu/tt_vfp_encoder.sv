@@ -3,10 +3,13 @@ module tt_vfp_encoder
 #( parameter NUM_LANE = 2)
 (
    input  logic [NUM_LANE-1:0]     [63:0] data_in,
+   input  logic                           no_upscale,  // select the half like widen_lo/hi but pass the raw element (no widening conversion)
    input  logic                    [ 1:0] data_sel,     // 0: same , 1: reserved, 2: upscale_lo, 3: upscale_hi
    output logic [NUM_LANE-1:0][3:0][16:0] f16_data_out,
    output logic [NUM_LANE-1:0][1:0][32:0] f32_data_out,
-   output logic [NUM_LANE-1:0][0:0][64:0] f64_data_out
+   output logic [NUM_LANE-1:0][0:0][64:0] f64_data_out,
+   output logic [NUM_LANE-1:0]      [ 1:0] f32_widen_nv,   // sNaN NV from fp16->fp32 widening
+   output logic [NUM_LANE-1:0]             f64_widen_nv    // sNaN NV from fp32->fp64 widening
 );
 
 `include "HardFloat_localFuncs.vi"
@@ -24,12 +27,14 @@ module tt_vfp_encoder
             .data_sel    (lane_sel       ),
             .f16_data_out(f16_data_out[i]),
             .f32_data_out(f32_data_out[i]),
-            .f64_data_out(f64_data_out[i])
+            .f64_data_out(f64_data_out[i]),
+            .f32_widen_nv(f32_widen_nv[i]),
+            .f64_widen_nv(f64_widen_nv[i])
          );
       end
    endgenerate
 
-   assign lane_sel = data_sel[1];
+   assign lane_sel = data_sel[1] & ~no_upscale;
 
    always_comb begin
       for (int i=0; i<NUM_LANE; i++) begin

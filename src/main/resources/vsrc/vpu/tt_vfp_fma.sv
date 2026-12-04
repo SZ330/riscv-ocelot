@@ -33,7 +33,7 @@ module tt_vfp_fma
 
    mulAddRecFNToRaw_preMul#(expWidth, sigWidth)
        mulAddToRaw_preMul(
-           `flControl_tininessBeforeRounding,
+           `flControl_tininessAfterRounding,
            i_op,
            i_a,
            i_b,
@@ -92,7 +92,7 @@ module tt_vfp_fma
 
    roundRawFNToRecFN#(expWidth, sigWidth, 0)
    roundRawOut(
-            `flControl_tininessBeforeRounding,
+            `flControl_tininessAfterRounding,
             invalidExc,
             1'b0,
             out_isNaN,

@@ -26,6 +26,7 @@ tt_decoded_mux.sv \
 tt_decoder.sv \
 tt_ex.sv \
 tt_ffs.sv \
+tt_fp64_div.sv \
 tt_fifo.sv \
 tt_id.sv \
 tt_lq.sv \
@@ -44,6 +45,8 @@ tt_vec_iadd.sv \
 tt_vec_idp.sv \
 tt_vec_imul.sv \
 tt_vec_mul_dp.sv \
+VecFP64rec7.sv \
+VecFP64rsqrt7.sv \
 tt_vec_regfile.sv \
 tt_vfp_encoder.sv \
 tt_vfp_encoder_lane.sv \

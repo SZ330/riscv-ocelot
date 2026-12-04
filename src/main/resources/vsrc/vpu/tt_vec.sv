@@ -649,7 +649,23 @@ module tt_vec #(
    
    assign o_vex_mem_lqdata_3c[VLEN-1:0]   = iterate_data_saved_3a[VLEN-1:0];  //mask applied in prior cycle to save rd dst flops
 
-   assign o_vex_mem_lqexc_1c           = fwren_1a ? fwrexc_1a : '0; 
+   // LMUL>1 mask-producing FP compares (vmfeq/vmflt/...) produce one mask-bit chunk per iteration but only write back
+   // on the final iteration (mask_only_rts_1a): accumulate fflags across all iterations in a holding register.
+   // The register is ignored on the first iteration (new instruction) and cleared on the final-iteration writeback.
+   csr_fp_exc mask_fflags_acc_q, mask_fflags_acc_1a;
+   logic      mask_fp_iter_1a, mask_fp_first_1a;
+   assign mask_fp_iter_1a  = fwren_1a & mask_only_instrn_1a;
+   assign mask_fp_first_1a = ~lmul_1a[2] ? (tot_iterate_cnt_1a[2:0] == 3'd0) : 1'b1;
+   assign mask_fflags_acc_1a = (mask_fp_first_1a ? '0 : mask_fflags_acc_q) | fwrexc_1a;
+   always_ff @(posedge i_clk, negedge i_reset_n) begin
+      if (~i_reset_n)                                 mask_fflags_acc_q <= '0;
+      else if (mask_fp_iter_1a & mask_only_rts_1a)    mask_fflags_acc_q <= '0;
+      else if (mask_fp_iter_1a)                       mask_fflags_acc_q <= mask_fflags_acc_1a;
+   end
+
+   assign o_vex_mem_lqexc_1c           = ~fwren_1a                       ? '0 :
+                                         ~mask_only_instrn_1a            ? fwrexc_1a :
+                                         mask_only_rts_1a                ? mask_fflags_acc_1a : '0;
    assign o_vex_mem_lqexc_2c           = fwren_2a ? fwrexc_2a : '0;
 
    always_ff @(posedge i_clk, negedge i_reset_n) begin
@@ -1031,6 +1047,7 @@ module tt_vec #(
        .i_sew           (i_csr.v_vsew[1:0]),
        .i_lmul          (i_csr.v_lmul[2:0]),
        .i_vl            (i_csr.v_vl[7:0]),
+       .i_vstart        (i_csr.v_vstart),
        .i_vs1           (i_id_ex_instrn[19:15]),
        .i_vta           (1'b0),  // TODO: Connect to vtype.vta when available (0=undisturbed, 1=agnostic)
        .i_vma           (1'b0),  // TODO: Connect to vtype.vma when available (0=undisturbed, 1=agnostic)

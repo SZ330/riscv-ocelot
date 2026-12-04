@@ -37,10 +37,20 @@ import tt_briscv_pkg::*;
    // Stage 0
    // Encode Floating Numbers
    logic [2:0][NUM_LANE-1:0]     [63:0] encoder_data_in_s0;
+   logic [2:0]                          encoder_no_upscale_s0;
    logic [2:0]                   [ 1:0] encoder_data_sel_s0;     // 0: inline ; 1: reserved; 2: widen_lo; 3: widen_hi
    logic [2:0][NUM_LANE-1:0][3:0][16:0] encoded_f16_data_s0;
    logic [2:0][NUM_LANE-1:0][1:0][32:0] encoded_f32_data_s0;
    logic [2:0][NUM_LANE-1:0][0:0][64:0] encoded_f64_data_s0;
+   // sNaN Invalid flag raised by the widening (recFNToRecFN) in the encoder, per widened operand/lane/element
+   logic [2:0][NUM_LANE-1:0]     [ 1:0] encoded_f32_wnv_s0;
+   logic [2:0][NUM_LANE-1:0]            encoded_f64_wnv_s0;
+   logic                                ctl_wnv_en_s0;   // widening FP arithmetic (not cvt / reduction)
+   logic [2:0][NUM_LANE-1:0]     [ 1:0] lane_f32_wnv_s1;
+   logic [2:0][NUM_LANE-1:0]            lane_f64_wnv_s1;
+   logic                                ctl_wnv_en_s1;
+   logic                                wide_nv_s1;
+   logic                                wide_nv_s2;
    logic      [NUM_LANE-1:0]     [63:0] int_data_s0;
    logic                                ctl_wdeop_s0;
 
@@ -91,16 +101,24 @@ import tt_briscv_pkg::*;
          (
             .data_in     (encoder_data_in_s0 [i]),
             .data_sel    (encoder_data_sel_s0[i]),
+            .no_upscale  (encoder_no_upscale_s0[i]),
             .f16_data_out(encoded_f16_data_s0[i]),
             .f32_data_out(encoded_f32_data_s0[i]),
-            .f64_data_out(encoded_f64_data_s0[i])
+            .f64_data_out(encoded_f64_data_s0[i]),
+            .f32_widen_nv(encoded_f32_wnv_s0 [i]),
+            .f64_widen_nv(encoded_f64_wnv_s0 [i])
          );
-   
+
          assign encoder_data_in_s0 [i] = i_rddata[i];
       end
    endgenerate
 
    always_comb begin
+      // vfwcvt.x[u].f.v / vfwcvt.rtz.x[u].f.v from an e32 source: the f32 element feeds recFNToIN as-is (no f16->f32 widening)
+      encoder_no_upscale_s0 = '0;
+      if (i_funct6 == 6'b010010 && i_sew == 2'h2 && (i_vs1 inside {5'b01000, 5'b01001, 5'b01110, 5'b01111})) begin
+         encoder_no_upscale_s0[1] = 1'b1;
+      end
       case (i_funct6)
          // vfwadd.vv
          6'b110000,
@@ -182,6 +200,10 @@ import tt_briscv_pkg::*;
          end
       endcase 
    end
+
+   // vfw{add,sub,mul,macc,...}: NV from widening is architectural. Excluded: VFUNARY0 (vfwcvt.* raise their own flags
+   // and int->fp sources are not FP data) and widening reductions (separate reduction path).
+   assign ctl_wnv_en_s0 = ctl_wdeop_s0 && (i_funct6 != 6'b010010) && !i_id_vfp_autogen.reductop;
 
    always_comb begin
       for (int i=0; i<NUM_LANE; i++) begin
@@ -268,8 +290,9 @@ import tt_briscv_pkg::*;
                                                      `round_near_maxMag;
          end
          ctl_funct6_s1        <=  i_funct6;
-         if ( ctl_wdeop_s0                  &&
-             !ctl_autogen_s1.reductop       &&
+         // Narrowing ops also process one 64-bit-lane-wide half per pass: pass 1 uses the upper half of the (dest-SEW indexed) mask.
+         if ( (ctl_wdeop_s0 || i_id_vfp_autogen.nrwop) &&
+             !i_id_vfp_autogen.reductop     &&
              i_id_vfp_autogen.replay_cnt[0]   ) begin
             ctl_vm0              <= (i_sew == 2'h0) ? i_vm0[NUM_LANE*4+:NUM_LANE*4] :
                                     (i_sew == 2'h1) ? i_vm0[NUM_LANE*2+:NUM_LANE*2] :
@@ -289,13 +312,20 @@ import tt_briscv_pkg::*;
          lane_f16_data_s1     <=  encoded_f16_data_s0;
          lane_f32_data_s1     <=  encoded_f32_data_s0;
          lane_f64_data_s1     <=  encoded_f64_data_s0;
+         lane_f32_wnv_s1      <=  encoded_f32_wnv_s0;
+         lane_f64_wnv_s1      <=  encoded_f64_wnv_s0;
+         ctl_wnv_en_s1        <=  ctl_wnv_en_s0;
          lane_int_data_s1     <=  int_data_s0;
       end
    end
 
    generate
       for (genvar i=0; i<NUM_LANE; i++) begin: lane
-         assign lane_valid_s1[i] = (ctl_sew_s1 <= 2'h1) ? {4{ctl_valid_s1}} &        ctl_vm0[4*i+:4]  :
+         // Narrowing: each lane converts 64b/(2*dest SEW) source elements; ctl_sew_s1 is the dest SEW.
+         assign lane_valid_s1[i] = ctl_autogen_s1.nrwop ? ((ctl_sew_s1 == 2'h0) ? {4{ctl_valid_s1}} &        ctl_vm0[4*i+:4]  :
+                                                           (ctl_sew_s1 == 2'h1) ? {4{ctl_valid_s1}} & {2'h0, ctl_vm0[2*i+:2]} :
+                                                                                  {4{ctl_valid_s1}} & {3'h0, ctl_vm0[1*i+:1]}) :
+                                   (ctl_sew_s1 <= 2'h1) ? {4{ctl_valid_s1}} &        ctl_vm0[4*i+:4]  :
                                    (ctl_sew_s1 == 2'h2) ? {4{ctl_valid_s1}} & {2'h0, ctl_vm0[2*i+:2]} :
                                                           {4{ctl_valid_s1}} & {3'h0, ctl_vm0[1*i+:1]};
 
@@ -334,6 +364,22 @@ import tt_briscv_pkg::*;
       end
    endgenerate
 
+   // Widened-operand NV: ctl_sew_s1 is the widened (destination) SEW: 2 = fp16->fp32 (2 elems/lane), 3 = fp32->fp64 (1 elem/lane)
+   always_comb begin
+      wide_nv_s1 = 1'b0;
+      for (int op=0; op<3; op++) begin
+         for (int i=0; i<NUM_LANE; i++) begin
+            if (ctl_sew_s1 == 2'h2) begin
+               for (int j=0; j<2; j++) wide_nv_s1 |= lane_f32_wnv_s1[op][i][j] & lane_valid_s1[i][j];
+            end else
+            if (ctl_sew_s1 == 2'h3) begin
+               wide_nv_s1 |= lane_f64_wnv_s1[op][i] & lane_valid_s1[i][0];
+            end
+         end
+      end
+      wide_nv_s1 &= ctl_wnv_en_s1 & ctl_valid_s1;
+   end
+
    always_comb begin
       o_result_exc = '0;
    
@@ -344,6 +390,8 @@ import tt_briscv_pkg::*;
          o_result_exc.fpUF |= lane_exc_s1[i][1];
          o_result_exc.fpNX |= lane_exc_s1[i][0];
       end
+      // sNaN consumed by a widening conversion of a widening FP arithmetic op (active elements only)
+      o_result_exc.fpNV |= wide_nv_s1;
    end
 
    assign o_result_valid      = ctl_valid_s1 && ( ctl_mode_s1  == 2'h0 &&
@@ -509,6 +557,7 @@ import tt_briscv_pkg::*;
    end
 
    always_ff @(posedge i_clk) begin
+      wide_nv_s2 <= wide_nv_s1;
       if (ctl_valid_s1) begin
          ctl_autogen_s2 <= ctl_autogen_s1;
          ctl_sew_s2     <= ctl_sew_s1;
@@ -567,6 +616,9 @@ import tt_briscv_pkg::*;
             o_result_ooo_exc.fpNX |= lane_exc_s1[i][0] || nrwop_exc_s2[i][0];
          end
       end
+
+      // sNaN consumed by the widening conversion (mad-type results are reported from s2)
+      o_result_ooo_exc.fpNV |= wide_nv_s2 & ctl_valid_s2;
 
       o_result_ooo_exc.fpNV |= f16_red_exc_s2[4] ||
                                f32_red_exc_s2[4] ||

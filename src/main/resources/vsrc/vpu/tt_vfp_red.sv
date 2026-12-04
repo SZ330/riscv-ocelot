@@ -112,7 +112,7 @@ module tt_vfp_red
               .sigWidth(sigWidth) )
    addRecFN
    (
-      .control       (`flControl_tininessBeforeRounding),
+      .control       (`flControl_tininessAfterRounding),
       .subOp         (1'b0),
       .a             (i_c),
       .b             (input_data),

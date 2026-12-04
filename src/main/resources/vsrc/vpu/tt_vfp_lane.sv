@@ -135,7 +135,7 @@ module tt_vfp_lane
                      .intWidth( 8) )
          fp2int
          (
-            .control          (`flControl_tininessBeforeRounding),
+            .control          (`flControl_tininessAfterRounding),
             .in               (i_f16_b      [i]),
             .roundingMode     (i_roundingMode  ),
             .signedOut        (i_signedOut     ),
@@ -191,7 +191,7 @@ module tt_vfp_lane
                         .sigWidth(11) )
             int2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .signedIn      (i_signedIn       ),
                .in            (i_int  [i*32+:32]),
                .roundingMode  (i_roundingMode   ),
@@ -206,7 +206,7 @@ module tt_vfp_lane
                            .outSigWidth(11) )
             fp2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .in            (i_f32_b       [i]),
                .roundingMode  (i_roundingMode   ),
                .out           (f16_ncvtff    [i]),
@@ -219,7 +219,7 @@ module tt_vfp_lane
                         .intWidth(16) )
             fp2int
             (
-               .control          (`flControl_tininessBeforeRounding),
+               .control          (`flControl_tininessAfterRounding),
                .in               (i_f32_b       [i]),
                .roundingMode     (i_roundingMode   ),
                .signedOut        (i_signedOut      ),
@@ -245,7 +245,7 @@ module tt_vfp_lane
                         .sigWidth(11) )
             int2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .signedIn      (i_signedIn       ),
                .in            (i_int    [i*8+:8]),
                .roundingMode  (i_roundingMode   ),
@@ -306,7 +306,7 @@ module tt_vfp_lane
                         .sigWidth(24) )
             int2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .signedIn      (i_signedIn       ),
                .in            (i_int  [i*64+:64]),
                .roundingMode  (i_roundingMode   ),
@@ -321,7 +321,7 @@ module tt_vfp_lane
                            .outSigWidth(24) )
             fp2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .in            (i_f64_b       [i]),
                .roundingMode  (i_roundingMode   ),
                .out           (f32_ncvtff    [i]),
@@ -334,7 +334,7 @@ module tt_vfp_lane
                         .intWidth(32) )
             fp2int
             (
-               .control          (`flControl_tininessBeforeRounding),
+               .control          (`flControl_tininessAfterRounding),
                .in               (i_f64_b       [i]),
                .roundingMode     (i_roundingMode   ),
                .signedOut        (i_signedOut      ),
@@ -360,7 +360,7 @@ module tt_vfp_lane
                         .sigWidth(24) )
             int2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .signedIn      (i_signedIn       ),
                .in            (i_int  [i*16+:16]),
                .roundingMode  (i_roundingMode   ),
@@ -375,7 +375,7 @@ module tt_vfp_lane
                            .outSigWidth(24) )
             fp2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .in            (i_f16_b       [i]),
                .roundingMode  (i_roundingMode   ),
                .out           (f32_wcvtff    [i]),
@@ -388,7 +388,7 @@ module tt_vfp_lane
                         .intWidth(32) )
             fp2int
             (
-               .control          (`flControl_tininessBeforeRounding),
+               .control          (`flControl_tininessAfterRounding),
                .in               (i_f16_b       [i]),
                .roundingMode     (i_roundingMode   ),
                .signedOut        (i_signedOut      ),
@@ -449,7 +449,7 @@ module tt_vfp_lane
                         .sigWidth(53) )
             int2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .signedIn      (i_signedIn       ),
                .in            (i_int  [i*32+:32]),
                .roundingMode  (i_roundingMode   ),
@@ -464,7 +464,7 @@ module tt_vfp_lane
                            .outSigWidth(53) )
             fp2fp
             (
-               .control       (`flControl_tininessBeforeRounding),
+               .control       (`flControl_tininessAfterRounding),
                .in            (i_f32_b       [i]),
                .roundingMode  (i_roundingMode   ),
                .out           (f64_wcvtff    [i]),
@@ -477,7 +477,7 @@ module tt_vfp_lane
                         .intWidth(64) )
             fp2int
             (
-               .control          (`flControl_tininessBeforeRounding),
+               .control          (`flControl_tininessAfterRounding),
                .in               (i_f32_b       [i]),
                .roundingMode     (i_roundingMode   ),
                .signedOut        (i_signedOut      ),
@@ -632,9 +632,9 @@ module tt_vfp_lane
             5'b01111: begin
                cvt_res = (i_sew == 2'h2) ? i32_wcvtxf :
                                            i64_wcvtxf;
-               cvt_exc = (i_sew == 2'h2) ? ({5{i_valid[0]}} & i32_wcvtxf_exc[0]) |
-                                           ({5{i_valid[1]}} & i32_wcvtxf_exc[1])  :
-                                           ({5{i_valid[0]}} & i64_wcvtxf_exc[0]) ;
+               cvt_exc = (i_sew == 2'h2) ? ({5{i_valid[0]}} & {i32_wcvtxf_exc[0][2] | i32_wcvtxf_exc[0][1], 3'h0, i32_wcvtxf_exc[0][0]}) |
+                                           ({5{i_valid[1]}} & {i32_wcvtxf_exc[1][2] | i32_wcvtxf_exc[1][1], 3'h0, i32_wcvtxf_exc[1][0]})  :
+                                           ({5{i_valid[0]}} & {i64_wcvtxf_exc[0][2] | i64_wcvtxf_exc[0][1], 3'h0, i64_wcvtxf_exc[0][0]}) ;
             end
             // vfwcvt.f.xu.v
             // vfwcvt.f.x.v
@@ -685,13 +685,13 @@ module tt_vfp_lane
                cvt_res = (i_sew == 2'h0) ? i8_ncvtxf  :
                          (i_sew == 2'h1) ? i16_ncvtxf :
                                            i32_ncvtxf;
-               cvt_exc = (i_sew == 2'h0) ? ({5{i_valid[0]}} & { i8_ncvtxf_exc[0][2], 3'h0,  i8_ncvtxf_exc[0][0]}) |
-                                           ({5{i_valid[1]}} & { i8_ncvtxf_exc[1][2], 3'h0,  i8_ncvtxf_exc[1][0]}) |
-                                           ({5{i_valid[2]}} & { i8_ncvtxf_exc[2][2], 3'h0,  i8_ncvtxf_exc[2][0]}) |
-                                           ({5{i_valid[3]}} & { i8_ncvtxf_exc[3][2], 3'h0,  i8_ncvtxf_exc[3][0]})  :
-                         (i_sew == 2'h1) ? ({5{i_valid[0]}} & {i16_ncvtxf_exc[0][2], 3'h0, i16_ncvtxf_exc[0][0]}) |
-                                           ({5{i_valid[1]}} & {i16_ncvtxf_exc[1][2], 3'h0, i16_ncvtxf_exc[1][0]})  :
-                                           ({5{i_valid[0]}} & {i32_ncvtxf_exc[0][2], 3'h0, i32_ncvtxf_exc[0][0]});
+               cvt_exc = (i_sew == 2'h0) ? ({5{i_valid[0]}} & {i8_ncvtxf_exc[0][2] | i8_ncvtxf_exc[0][1], 3'h0, i8_ncvtxf_exc[0][0]}) |
+                                           ({5{i_valid[1]}} & {i8_ncvtxf_exc[1][2] | i8_ncvtxf_exc[1][1], 3'h0, i8_ncvtxf_exc[1][0]}) |
+                                           ({5{i_valid[2]}} & {i8_ncvtxf_exc[2][2] | i8_ncvtxf_exc[2][1], 3'h0, i8_ncvtxf_exc[2][0]}) |
+                                           ({5{i_valid[3]}} & {i8_ncvtxf_exc[3][2] | i8_ncvtxf_exc[3][1], 3'h0, i8_ncvtxf_exc[3][0]})  :
+                         (i_sew == 2'h1) ? ({5{i_valid[0]}} & {i16_ncvtxf_exc[0][2] | i16_ncvtxf_exc[0][1], 3'h0, i16_ncvtxf_exc[0][0]}) |
+                                           ({5{i_valid[1]}} & {i16_ncvtxf_exc[1][2] | i16_ncvtxf_exc[1][1], 3'h0, i16_ncvtxf_exc[1][0]})  :
+                                           ({5{i_valid[0]}} & {i32_ncvtxf_exc[0][2] | i32_ncvtxf_exc[0][1], 3'h0, i32_ncvtxf_exc[0][0]});
             end
             // vfncvt.f.f.v
             // vfncvt.rod.f.f.v

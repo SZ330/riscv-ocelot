@@ -58,6 +58,7 @@ module tt_vec_div_unit
    input  logic [1:0]                     i_sew,       // element width: 00=8b, 01=16b, 10=32b, 11=64b
    input  logic [2:0]                     i_lmul,      // length multiplier
    input  logic [7:0]                     i_vl,        // vector length
+   input  logic [$clog2(VLEN+1)-1:0]      i_vstart,    // vector start (elements < vstart are prestart: vd unchanged, no fflags)
    input  logic                           i_vta,       // vector tail agnostic
    input  logic                           i_vma,       // vector mask agnostic
    
@@ -283,12 +284,37 @@ module tt_vec_div_unit
          );
       end
    endgenerate
+
+   // SEW=64 vfrsqrt7 / vfrec7 units (#29) - always connected
+   logic [VLEN/64-1:0][63:0] fp64_sqrt7_out;
+   logic [VLEN/64-1:0][4:0]  fp64_sqrt7_exc;
+   logic [VLEN/64-1:0][63:0] fp64_rec7_out;
+   logic [VLEN/64-1:0][4:0]  fp64_rec7_exc;
+
+   generate
+      for (genvar i = 0; i < VLEN/64; i++) begin : gen_fp64_sqrt7
+         VecFP64rsqrt7 fp64_sqrt7_inst (
+            .io_in            (src2_sew64[i]),
+            .io_roundingMode  (i_frm),
+            .io_out           (fp64_sqrt7_out[i]),
+            .io_exceptionFlags(fp64_sqrt7_exc[i])
+         );
+         VecFP64rec7 fp64_rec7_inst (
+            .io_in            (src2_sew64[i]),
+            .io_roundingMode  (i_frm),
+            .io_out           (fp64_rec7_out[i]),
+            .io_exceptionFlags(fp64_rec7_exc[i])
+         );
+      end
+   endgenerate
    
    logic int_div_state_update;
    
    // Integer division context storage (preserved during multi-cycle operation)
    logic [tt_briscv_pkg::LQ_DEPTH_LOG2-1:0] stored_ldqid;
    logic [7:0] stored_vl;
+   logic [$clog2(VLEN+1)-1:0] stored_vstart;
+   logic [2:0] stored_frm;  // frm latched at instruction start (#30)
    logic [2:0] stored_lmul_cnt;
    logic [1:0] stored_sew;
    logic stored_vm, stored_vta, stored_vma;
@@ -315,6 +341,12 @@ module tt_vec_div_unit
    logic [15:0] fp16_div_a, fp16_div_b;  // IEEE FP16 inputs
    logic [15:0] fp16_div_result;         // IEEE FP16 output
    logic [4:0] fp16_div_exc;             // Exception flags
+
+   // FP64 division/sqrt unit interface
+   logic fp64_div_vld, fp64_sqrt_vld, fp64_div_ack, fp64_div_rts, fp64_div_rtr;
+   logic [63:0] fp64_div_a, fp64_div_b;  // IEEE FP64 inputs
+   logic [63:0] fp64_div_result;         // IEEE FP64 output
+   logic [4:0] fp64_div_exc;             // Exception flags
 
    // FP32 division/sqrt unit interface  
    logic fp32_div_vld, fp32_sqrt_vld, fp32_div_ack, fp32_div_rts, fp32_div_rtr;
@@ -361,7 +393,7 @@ module tt_vec_div_unit
       .o_ack(fp16_div_ack),
       .i_a(fp16_div_a),
       .i_b(fp16_div_b),
-      .i_rm(i_frm),
+      .i_rm(stored_frm),
       .o_rts(fp16_div_rts),
       .i_rtr(fp16_div_rtr),
       .o_result(fp16_div_result),
@@ -377,13 +409,29 @@ module tt_vec_div_unit
       .o_ack(fp32_div_ack),
       .i_a(fp32_div_a),
       .i_b(fp32_div_b),
-      .i_rm(i_frm),
+      .i_rm(stored_frm),
       .o_rts(fp32_div_rts),
       .i_rtr(fp32_div_rtr),
       .o_result(fp32_div_result),
       .o_exc(fp32_div_exc)
    );
    
+   // FP64 division/sqrt unit instantiation
+   tt_fp64_div fp64_div_unit (
+      .i_clk(i_clk),
+      .i_reset_n(i_reset_n),
+      .i_vld_div(fp64_div_vld),
+      .i_vld_sqrt(fp64_sqrt_vld),
+      .o_ack(fp64_div_ack),
+      .i_a(fp64_div_a),
+      .i_b(fp64_div_b),
+      .i_rm(stored_frm),
+      .o_rts(fp64_div_rts),
+      .i_rtr(fp64_div_rtr),
+      .o_result(fp64_div_result),
+      .o_exc(fp64_div_exc)
+   );
+
    // Separate output result multiplexing for sqrt, sqrt7, rec7, and integer operations
    logic [VLEN-1:0] sqrt_result, sqrt7_result, rec7_result, int_div_result;
    logic [VLEN-1:0] sqrt_exc, sqrt7_exc, rec7_exc;
@@ -420,6 +468,11 @@ module tt_vec_div_unit
             sqrt7_exc |= {fp32_sqrt7_exc[i][4], fp32_sqrt7_exc[i][3:0]};
          end
 */
+      end else if (is_sqrt7_op && i_sew == 2'b11) begin // SEW=64
+         for (int i = 0; i < VLEN/64; i++) begin
+            sqrt7_result[i*64 +: 64] = fp64_sqrt7_out[i];
+            sqrt7_exc[i*64 +: 5] = fp64_sqrt7_exc[i];
+         end
       end
    end
 
@@ -453,6 +506,11 @@ module tt_vec_div_unit
             rec7_exc |= {fp32_rec7_exc[i][4], fp32_rec7_exc[i][3:0]};
          end
 */
+      end else if (is_rec_op && i_sew == 2'b11) begin // SEW=64
+         for (int i = 0; i < VLEN/64; i++) begin
+            rec7_result[i*64 +: 64] = fp64_rec7_out[i];
+            rec7_exc[i*64 +: 5] = fp64_rec7_exc[i];
+         end
       end
    end
 
@@ -469,6 +527,8 @@ module tt_vec_div_unit
          if (int_div_state == INT_IDLE && int_div_state_nxt == INT_BUSY) begin
             stored_ldqid <= i_ldqid;
             stored_vl <= i_vl;
+            stored_vstart <= i_vstart;
+            stored_frm <= i_frm;
             stored_lmul_cnt <= i_lmul_cnt;
             stored_sew <= i_sew;
             stored_vm <= i_vm;
@@ -494,7 +554,7 @@ module tt_vec_div_unit
          
          // Update element index during processing
          if (int_div_state == INT_BUSY) begin
-            if ((int_div_ack && !stored_is_fdiv_op && !stored_is_sqrt_op) || ((fp16_div_rts || fp32_div_rts) && (stored_is_fdiv_op || stored_is_sqrt_op))) begin
+            if ((int_div_ack && !stored_is_fdiv_op && !stored_is_sqrt_op) || ((fp16_div_rts || fp32_div_rts || fp64_div_rts) && (stored_is_fdiv_op || stored_is_sqrt_op))) begin
                int_element_idx <= int_element_idx + 1;
             end
          end
@@ -522,7 +582,8 @@ module tt_vec_div_unit
          
          INT_BUSY: begin
             // Move to next element or completion for integer division
-            if (int_div_ack && !stored_is_fdiv_op) begin
+            // (the integer divider must not drive completion of FP div/sqrt: vfsqrt has stored_is_fdiv_op=0)
+            if (int_div_ack && !stored_is_fdiv_op && !stored_is_sqrt_op) begin
                int_div_state_update = 1'b1;
                if (int_operation_complete) begin
                   int_div_state_nxt = INT_DONE;
@@ -530,7 +591,7 @@ module tt_vec_div_unit
                // Stay in INT_BUSY for next element
             end
             // Handle FP division/sqrt completion
-            else if ((fp16_div_rts || fp32_div_rts) && (stored_is_fdiv_op || stored_is_sqrt_op)) begin
+            else if ((fp16_div_rts || fp32_div_rts || fp64_div_rts) && (stored_is_fdiv_op || stored_is_sqrt_op)) begin
                int_div_state_update = 1'b1;
                if (int_operation_complete) begin
                   int_div_state_nxt = INT_DONE;
@@ -597,7 +658,7 @@ module tt_vec_div_unit
          // Control signals
          int_div_sgn = stored_is_signed_op;
          int_div_rem = stored_is_rem_op;
-         int_div_vld = !int_div_rts;  // Start next operation when previous is done
+         int_div_vld = !int_div_rts && !stored_is_fdiv_op && !stored_is_sqrt_op;  // integer ops only; Start next operation when previous is done
       end
    end
    
@@ -615,6 +676,10 @@ module tt_vec_div_unit
       fp32_sqrt_vld = 1'b0;
       fp32_div_a = '0;
       fp32_div_b = '0;
+      fp64_div_vld = 1'b0;
+      fp64_sqrt_vld = 1'b0;
+      fp64_div_a = '0;
+      fp64_div_b = '0;
       
       if (int_div_state == INT_BUSY && (stored_is_fdiv_op || stored_is_sqrt_op)) begin
          // Extract current element data based on SEW
@@ -655,6 +720,24 @@ module tt_vec_div_unit
                   fp32_div_vld = !fp32_div_rts;  // Start div operation
                end
             end
+            2'b11: begin // SEW=64 (FP64)
+               if (stored_is_sqrt_op) begin
+                  // Square root: sqrt(vs2)
+                  fp64_div_a = src2_sew64[int_element_idx];  // Radicand (vs2)
+                  fp64_div_b = '0;  // Not used for sqrt
+                  fp64_sqrt_vld = !fp64_div_rts;  // Start sqrt operation
+               end else if (stored_is_reverse_div_op) begin
+                  // Reverse division: vs1/scalar / vs2
+                  fp64_div_a = src1_sew64[int_element_idx];  // Dividend (vs1 or scalar)
+                  fp64_div_b = src2_sew64[int_element_idx];  // Divisor (vs2)
+                  fp64_div_vld = !fp64_div_rts;  // Start div operation
+               end else begin
+                  // Normal division: vs2 / vs1/scalar
+                  fp64_div_a = src2_sew64[int_element_idx];  // Dividend (vs2)
+                  fp64_div_b = src1_sew64[int_element_idx];  // Divisor (vs1 or scalar)
+                  fp64_div_vld = !fp64_div_rts;  // Start div operation
+               end
+            end
          endcase
       end
    end
@@ -662,6 +745,7 @@ module tt_vec_div_unit
    // Always ready to accept FP results (blocking operation with dedicated writeback)
    assign fp16_div_rtr = 1'b1;
    assign fp32_div_rtr = 1'b1;
+   assign fp64_div_rtr = 1'b1;
    
    // Integer division result register - updated incrementally as each element completes
    always_ff @(posedge i_clk) begin
@@ -713,6 +797,11 @@ module tt_vec_div_unit
             fp_div_result[int_element_idx*32 +: 32] <= fp32_div_result;
             fp_div_exc[int_element_idx*32 +: 5] <= fp32_div_exc;  // Accumulate exceptions
          end
+         // Update FP64 result when each division completes
+         else if (int_div_state == INT_BUSY && (stored_is_fdiv_op | stored_is_sqrt_op) && stored_sew == 2'b11 && fp64_div_rts && fp64_div_rtr) begin
+            fp_div_result[int_element_idx*64 +: 64] <= fp64_div_result;
+            fp_div_exc[int_element_idx*64 +: 5] <= fp64_div_exc;  // Accumulate exceptions
+         end
       end
    end
 
@@ -750,6 +839,8 @@ module tt_vec_div_unit
    assign use_stored_context = (int_div_state != INT_IDLE);
    assign sel_sew = use_stored_context ? stored_sew : i_sew;
    assign sel_vl = use_stored_context ? stored_vl : i_vl;
+   logic [$clog2(VLEN+1)-1:0] sel_vstart;
+   assign sel_vstart = use_stored_context ? stored_vstart : i_vstart;
    assign sel_lmul_cnt = use_stored_context ? stored_lmul_cnt : i_lmul_cnt;
    assign sel_vm0 = use_stored_context ? stored_vm0 : i_vm0;
    
@@ -846,6 +937,15 @@ module tt_vec_div_unit
       endcase
    end
 
+   // Prestart mask (#34): byte i belongs to an element whose absolute index (across the LMUL group)
+   // is >= vstart.  Elements below vstart keep vd (src3) and must not raise fflags.
+   logic [VLEN/8-1:0] vstart_ok;
+   always_comb begin
+      for (int i = 0; i < VLEN/8; i++) begin
+         vstart_ok[i] = (($clog2(VLEN+2))'(mask_base_offset) + ($clog2(VLEN+2))'(i >> (sel_sew))) >= ($clog2(VLEN+2))'(sel_vstart);
+      end
+   end
+
       logic sel_vm, sel_vta, sel_vma;
       logic [VLEN-1:0] sel_src3;
       assign sel_vm = use_stored_context ? stored_vm : i_vm;
@@ -862,7 +962,9 @@ module tt_vec_div_unit
       if (sel_vm) begin
          // Unmasked operation (vm=1): handle tail agnostic
          for (int i = 0; i < VLEN/8; i++) begin
-            if (vl_mask[i]) begin
+            if (!vstart_ok[i]) begin
+               merged_result[i*8 +: 8] = sel_src3[i*8 +: 8];  // Prestart elements: vd unchanged
+            end else if (vl_mask[i]) begin
                merged_result[i*8 +: 8] = compute_result[i*8 +: 8];  // Active elements
                merged_exc[i*8 +: 5] = compute_exc[i*8 +: 5];  // Active elements
             end else begin
@@ -873,7 +975,9 @@ module tt_vec_div_unit
       end else begin
          // Masked operation (vm=0): apply mask and handle agnostic policies
          for (int i = 0; i < VLEN/8; i++) begin
-            if (vl_mask[i]) begin
+            if (!vstart_ok[i]) begin
+               merged_result[i*8 +: 8] = sel_src3[i*8 +: 8];  // Prestart elements: vd unchanged
+            end else if (vl_mask[i]) begin
                if (active_mask[i]) begin
                   merged_result[i*8 +: 8] = compute_result[i*8 +: 8];  // Active masked elements
                   merged_exc[i*8 +: 5] = compute_exc[i*8 +: 5];  // Active masked elements

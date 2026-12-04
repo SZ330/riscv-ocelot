@@ -83,7 +83,7 @@ module tt_vfp_ex_unit
                .sigWidth(sigWidth))
    int2fp
    (
-      .control       (`flControl_tininessBeforeRounding),
+      .control       (`flControl_tininessAfterRounding),
       .signedIn      (i_signedIn),
       .in            (i_int),
       .roundingMode  (i_roundingMode),
@@ -99,14 +99,14 @@ module tt_vfp_ex_unit
                .intWidth(expWidth+sigWidth) )
    fp2int
    (
-      .control          (`flControl_tininessBeforeRounding),
+      .control          (`flControl_tininessAfterRounding),
       .in               (i_b),
       .roundingMode     (i_roundingMode),
       .signedOut        (i_signedOut),
       .out              (o_int_res),
       .intExceptionFlags(int_exc_raw)
    );
-   assign o_int_exc = {5{i_valid}} & {int_exc_raw[2], 3'h0, int_exc_raw[0]};
+   assign o_int_exc = {5{i_valid}} & {int_exc_raw[2] | int_exc_raw[1], 3'h0, int_exc_raw[0]};
 
    // Comparison
    logic [4:0] cmp_exc_raw;

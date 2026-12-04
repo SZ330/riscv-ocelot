@@ -64,7 +64,7 @@ module tt_fp16_div (
     ) div_unit (
         .nReset(i_reset_n),
         .clock(i_clk),
-        .control(`flControl_default),
+        .control(`flControl_tininessAfterRounding),
         
         // Input handshake
         .inReady(o_ack),

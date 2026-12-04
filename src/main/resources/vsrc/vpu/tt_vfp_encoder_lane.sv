@@ -5,7 +5,9 @@ module tt_vfp_encoder_lane
    input  logic             data_sel,     // 0: same , 1: upscale
    output logic [3:0][16:0] f16_data_out,
    output logic [1:0][32:0] f32_data_out,
-   output logic [0:0][64:0] f64_data_out
+   output logic [0:0][64:0] f64_data_out,
+   output logic      [1:0]  f32_widen_nv,  // NV raised by fp16->fp32 widening (sNaN input), only when data_sel==1
+   output logic             f64_widen_nv   // NV raised by fp32->fp64 widening (sNaN input), only when data_sel==1
 );
 
 `include "HardFloat_localFuncs.vi"
@@ -14,6 +16,8 @@ module tt_vfp_encoder_lane
    logic [3:0][16:0] f16_converted;
    logic [1:0][32:0] f32_converted, f32_upscaled;
    logic [0:0][64:0] f64_converted, f64_upscaled;
+   logic      [1:0][4:0] f32_widen_exc;
+   logic      [0:0][4:0] f64_widen_exc;
 
    generate
       for (genvar i=0; i<4; i++) begin: f16
@@ -38,12 +42,14 @@ module tt_vfp_encoder_lane
          recFNToRecFN #(.inExpWidth(5), .inSigWidth(11), .outExpWidth(8), .outSigWidth(24))
          fp16_to_fp32
          (
-            .control       (`flControl_tininessBeforeRounding),
+            .control       (`flControl_tininessAfterRounding),
             .in            (f16_converted[i]),
             .roundingMode  (`round_near_even),
             .out           (f32_upscaled [i]),
-            .exceptionFlags()
+            .exceptionFlags(f32_widen_exc[i])
          );
+
+         assign f32_widen_nv[i] = data_sel & f32_widen_exc[i][4];
 
          assign f32_data_out[i] = data_sel ? f32_upscaled[i] : f32_converted[i];
       end
@@ -59,12 +65,14 @@ module tt_vfp_encoder_lane
          recFNToRecFN #(.inExpWidth(8), .inSigWidth(24), .outExpWidth(11), .outSigWidth(53))
          fp32_to_fp64
          (
-            .control       (`flControl_tininessBeforeRounding),
+            .control       (`flControl_tininessAfterRounding),
             .in            (f32_converted[0]),
             .roundingMode  (`round_near_even),
             .out           (f64_upscaled    ),
-            .exceptionFlags()
+            .exceptionFlags(f64_widen_exc[i])
          );
+
+         assign f64_widen_nv = data_sel & f64_widen_exc[i][4];
 
          assign f64_data_out[i] = data_sel ? f64_upscaled[i] : f64_converted[i];
       end
