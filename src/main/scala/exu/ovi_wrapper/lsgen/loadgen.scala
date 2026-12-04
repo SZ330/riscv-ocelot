@@ -29,6 +29,10 @@ extends Bundle with VecLSGenConstants {
   val last       = Bool()
   val dir        = Bool() // for padding of return data
   val is_fof     = Bool()
+  // precise vector exceptions: absolute architectural index of the FIRST ACTIVE element of this packet
+  // (segment index for nf>1 ops) and the (unaligned) virtual address of that element
+  val elem_idx   = UInt(ELEM_IDX_W.W)
+  val vaddr      = UInt(64.W)
   val uop        = new MicroOp()
 }
 
@@ -167,6 +171,8 @@ extends Module with VecLSGenConstants {
   bypass_packet.uop        := config_info.uop
   bypass_packet.dir        := DontCare
   bypass_packet.is_fof     := config_info.is_fof 
+  bypass_packet.elem_idx   := 0.U
+  bypass_packet.vaddr      := 0.U
 
   // BYPASS case (no output but assert last and el_count = 0)
   when (state === State.BYPASS) {

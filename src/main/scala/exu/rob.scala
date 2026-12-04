@@ -86,6 +86,11 @@ class RobIo(
 
   val fflags = Flipped(Vec(numFpuPorts, new ValidIO(new FFlagsResp())))
   val lxcpt = Flipped(new ValidIO(new Exception())) // LSU
+  // Vector exceptions (illegal vector instruction / vector memory fault) reported by the OVI wrapper at completion.
+  // Unlike lxcpt these entries are already "unsafe" until their response, so no unsafe assertion applies.
+  val vxcpt = Flipped(new ValidIO(new Exception()))
+  val vxcpt_vstart = Input(UInt(log2Ceil(coreParams.vLen+1).W)) // faulting element index (vector memory faults only)
+  val vxcpt_has_vstart = Input(Bool())
 
   // Commit stage (free resources; also used for rollback).
   val commit = Output(new CommitSignals())
@@ -96,6 +101,8 @@ class RobIo(
 
   // Communicate exceptions to the CSRFile
   val com_xcpt = Valid(new CommitExceptionSignals())
+  // vstart to write into the CSR when the vector memory fault being thrown is committed
+  val com_vstart = Valid(UInt(log2Ceil(coreParams.vLen+1).W))
 
   // Let the CSRFile stall us (e.g., wfi).
   val csr_stall = Input(Bool())
@@ -271,6 +278,8 @@ class Rob(
   val r_xcpt_val       = RegInit(false.B)
   val r_xcpt_uop       = Reg(new MicroOp())
   val r_xcpt_badvaddr  = Reg(UInt(coreMaxAddrBits.W))
+  val r_xcpt_vstart    = Reg(UInt(log2Ceil(coreParams.vLen+1).W))
+  val r_xcpt_has_vstart = RegInit(false.B)
   io.flush_frontend := r_xcpt_val
 
   //--------------------------------------------------
@@ -409,6 +418,10 @@ class Rob(
         assert(rob_unsafe(GetRowIdx(io.lxcpt.bits.uop.rob_idx)),
           "An instruction marked as safe is causing an exception")
       }
+    }
+    when (io.vxcpt.valid && MatchBank(GetBankIdx(io.vxcpt.bits.uop.rob_idx)) &&
+          rob_val(GetRowIdx(io.vxcpt.bits.uop.rob_idx))) {
+      rob_exception(GetRowIdx(io.vxcpt.bits.uop.rob_idx)) := true.B
     }
     can_throw_exception(w) := rob_val(rob_head) && rob_exception(rob_head)
 
@@ -583,6 +596,8 @@ class Rob(
   io.com_xcpt.bits.cause := r_xcpt_uop.exc_cause
 
   io.com_xcpt.bits.badvaddr := Sext(r_xcpt_badvaddr, xLen)
+  io.com_vstart.valid := io.com_xcpt.valid && r_xcpt_has_vstart
+  io.com_vstart.bits  := r_xcpt_vstart
   val insn_sys_pc2epc =
     rob_head_vals.reduce(_|_) && PriorityMux(rob_head_vals, io.commit.uops.map{u => u.is_sys_pc2epc})
 
@@ -654,7 +669,17 @@ class Rob(
   }
 
   when (!(io.flush.valid || exception_thrown) && rob_state =/= s_rollback) {
-    when (io.lxcpt.valid) {
+    when (io.vxcpt.valid && !io.lxcpt.valid) {
+      val new_xcpt_uop = io.vxcpt.bits.uop
+      when (!r_xcpt_val || IsOlder(new_xcpt_uop.rob_idx, r_xcpt_uop.rob_idx, rob_head_idx)) {
+        r_xcpt_val              := true.B
+        next_xcpt_uop           := new_xcpt_uop
+        next_xcpt_uop.exc_cause := io.vxcpt.bits.cause
+        r_xcpt_badvaddr         := io.vxcpt.bits.badvaddr
+        r_xcpt_vstart           := io.vxcpt_vstart
+        r_xcpt_has_vstart       := io.vxcpt_has_vstart
+      }
+    } .elsewhen (io.lxcpt.valid) {
       val new_xcpt_uop = io.lxcpt.bits.uop
 
       when (!r_xcpt_val || IsOlder(new_xcpt_uop.rob_idx, r_xcpt_uop.rob_idx, rob_head_idx)) {
@@ -662,6 +687,7 @@ class Rob(
         next_xcpt_uop           := new_xcpt_uop
         next_xcpt_uop.exc_cause := io.lxcpt.bits.cause
         r_xcpt_badvaddr         := io.lxcpt.bits.badvaddr
+        r_xcpt_has_vstart       := false.B
       }
     } .elsewhen (!r_xcpt_val && enq_xcpts.reduce(_|_)) {
       val idx = enq_xcpts.indexWhere{i: Bool => i}
@@ -670,6 +696,7 @@ class Rob(
       r_xcpt_val      := true.B
       next_xcpt_uop   := io.enq_uops(idx)
       r_xcpt_badvaddr := AlignPCToBoundary(io.xcpt_fetch_pc, icBlockBytes) | io.enq_uops(idx).pc_lob
+      r_xcpt_has_vstart := false.B
 
     }
   }

@@ -148,6 +148,10 @@ extends Module with VecLSGenConstants {
   io.store_packet.bits.last     := (state === State.PACKING) && (vl_constraint_met)
   io.store_packet.bits.uop      := io.start.bits.uop
 
+  // absolute element index of the first element of this packet: CTR = [group, el, seg] so CTR >> el_mask_off
+  // (for nf>1 this is the segment index; the seg field selects the field inside the segment)
+  io.store_packet.bits.elem_idx := (EEW_CTR >> el_mask_off)
+
   // ======== State Machine ========
 
   switch (state) {

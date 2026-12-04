@@ -176,6 +176,9 @@ extends Module with VecLSGenConstants {
   io.store_packet.bits.last     := (state === State.SKIPPING) && (vl_constraint_met || max_ctr_met)
   io.store_packet.bits.uop      := io.start.bits.uop
 
+  // absolute element index of the first element of this packet (for precise vector exceptions)
+  io.store_packet.bits.elem_idx := (current_v_group_id << el_mask_width) | current_el_id
+
   // ======== State Machine ========
 
   switch (state) {

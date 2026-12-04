@@ -155,7 +155,8 @@ extends Module with VecLSGenConstants {
   // only in the case of strided (not index) since VPU should not send the idx/mask below vstart
 
   // split vstart into it's el_id and v_group_id components
-  val el_mask_width = (log2Ceil(VLEN).U - eew_enc)
+  // (was log2Ceil(VLEN): bits instead of bytes, which mis-split vstart for vstart >= elements-per-vreg)
+  val el_mask_width = (log2Ceil(VLEN_BYTES).U - eew_enc)
   val vstart_el_id      = vstart & ((1.U << el_mask_width) - 1.U)
   val vstart_v_group_id = vstart >> el_mask_width
 
@@ -163,6 +164,10 @@ extends Module with VecLSGenConstants {
   val vstart_dist     = (vstart - current_ctr) // distance to vstart
   val vstart_last_inc = ((vstart_dist & (vstart_dist - 1.U)) === 0.U) // if the distance is 1-hot, then only 1 jump away from vstart
   val vstart_skip_enc = PriorityEncoder(vstart_dist) // jump by power of 2
+
+  // absolute element index / vaddr of the (single) element of this packet (for precise vector exceptions)
+  io.load_packet.bits.elem_idx := (current_v_group_id << el_mask_width) | current_el_id
+  io.load_packet.bits.vaddr    := io.load_packet.bits.addr
 
   // ======== State Machine ========
 

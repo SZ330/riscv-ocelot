@@ -1134,10 +1134,38 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     csr.io.vector.get.set_vxsat := vxsat_commit.reduce(_||_)
     // config updates
     csr.io.vector.get.set_vtype := exe_units.vec_exe_unit.io.ovi.set_vtype
+    // CSRFile asserts set_vl <= set_vtype.bits.vlMax even when only vl is written: keep the bits sane
+    when (!exe_units.vec_exe_unit.io.ovi.set_vtype.valid) {
+      csr.io.vector.get.set_vtype.bits := csr.io.vector.get.vconfig.vtype
+    }
     csr.io.vector.get.set_vl := exe_units.vec_exe_unit.io.ovi.set_vl
-    // vstart update
-    // reset vstart after VPU issue with non-zero vstart
-    when (exe_units.vec_exe_unit.io.ovi.reset_vstart) {
+    // fault-only-first load that faulted at element k>0: vl := k, applied at ROB commit of that load
+    val ff_pending = RegInit(VecInit(Seq.fill(numRobEntries)(false.B)))
+    val ff_vl      = Reg(Vec(numRobEntries, UInt(log2Up(maxVLMax + 1).W)))
+    val ff_set     = exe_units.vec_exe_unit.io.ovi.set_vl_ff
+    val ff_commit  = Wire(Vec(coreWidth, Bool()))
+    for (w <- 0 until coreWidth) {
+      val com_idx = rob.io.commit.uops(w).rob_idx
+      ff_commit(w) := rob.io.commit.valids(w) && ff_pending(com_idx)
+      when (rob.io.commit.valids(w)) { ff_pending(com_idx) := false.B }
+      when (dis_fire(w)) { ff_pending(dis_uops(w).rob_idx) := false.B }
+    }
+    when (ff_set.valid) {
+      ff_pending(ff_set.bits.rob_idx) := true.B
+      ff_vl(ff_set.bits.rob_idx)      := ff_set.bits.vl
+    }
+    when (ff_commit.reduce(_||_)) {
+      csr.io.vector.get.set_vl.valid := true.B
+      csr.io.vector.get.set_vl.bits  := ff_vl(PriorityMux(ff_commit, rob.io.commit.uops.map(_.rob_idx)))
+    }
+    // vstart update: a vector memory fault thrown at ROB commit sets vstart to the faulting element; a committing
+    // non-trapping vector instruction (not vset*) resets a non-zero vstart. Never speculatively, never on illegal.
+    val vec_commit_clr_vstart = (0 until coreWidth).map(w =>
+      rob.io.commit.valids(w) && rob.io.commit.uops(w).uopc === uopVEC).reduce(_||_) && (csr.io.vector.get.vstart =/= 0.U)
+    when (rob.io.com_vstart.valid) {
+      csr.io.vector.get.set_vstart.valid := true.B
+      csr.io.vector.get.set_vstart.bits  := rob.io.com_vstart.bits
+    } .elsewhen (vec_commit_clr_vstart) {
       csr.io.vector.get.set_vstart.valid := true.B
       csr.io.vector.get.set_vstart.bits  := 0.U
     } .otherwise {
@@ -1401,6 +1429,18 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   rob.io.lsu_clr_bsy    := io.lsu.clr_bsy
   rob.io.lsu_clr_unsafe := io.lsu.clr_unsafe
   rob.io.lxcpt          <> io.lsu.lxcpt
+  rob.io.vxcpt.valid    := false.B
+  rob.io.vxcpt.bits     := DontCare
+  rob.io.vxcpt_vstart   := 0.U
+  rob.io.vxcpt_has_vstart := false.B
+  if (usingVector) {
+    val ovi_io = exe_units.vec_exe_unit.io.ovi
+    rob.io.vxcpt            := ovi_io.xcpt
+    rob.io.vxcpt_vstart     := ovi_io.xcpt_vstart
+    rob.io.vxcpt_has_vstart := ovi_io.xcpt_has_vstart
+    ovi_io.commit_valid     := rob.io.commit.valids
+    ovi_io.commit_rob_idx   := rob.io.commit.uops.map(_.rob_idx)
+  }
 
   assert (!(csr.io.singleStep), "[core] single-step is unsupported.")
 
@@ -1679,7 +1719,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   if (usingVector) {
     exe_units.vec_exe_unit.io.ovi.rob_pnr_idx := rob.io.rob_pnr_idx
     exe_units.vec_exe_unit.io.ovi.rob_head_idx := rob.io.rob_head_idx
-    exe_units.vec_exe_unit.io.ovi.exception := csr.io.exception && csr.io.status.xs.orR 
+    exe_units.vec_exe_unit.io.ovi.exception := csr.io.exception
   }
 
   io.rocc := DontCare

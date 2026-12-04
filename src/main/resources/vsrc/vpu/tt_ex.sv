@@ -89,6 +89,7 @@ module tt_ex #(
 
    // To MEM
    output      tt_briscv_pkg::mem_skidbuf_s o_ex_mem_payload,
+   output logic [13:0]                      o_ex_vecld_elem_base, // absolute index of lane 0 (in data-EEW elements) of the register iteration in o_ex_mem_payload
    output wire                           o_ex_mem_vld,
 
    // Unique identifier for debug
@@ -442,6 +443,10 @@ assign ex_mem_payload.mem_lqid     = '0;
 
 				     
 // Send the 1c or 2c payload to mem (1c and 2c can't be active at the same)
+// Element index (in data-EEW units) of lane 0 of the register written by this iteration. Segment loads: the
+// segment index of lane 0 (field/seg_iter does not change the segment index). Whole-register loads: one register per seg_iter.
+assign o_ex_vecld_elem_base = 14'(ex_vecldst_base_elem_done) +
+                              (ex_vecldst_autogen.ldst_whole_register ? 14'(ex_vecldst_id_seg_iter) * 14'(ex_vecldst_elem_per_iter) : 14'd0);
 assign o_ex_mem_payload = (ex_vld_q & ex_type_vecldst_q) ? ex_mem_payload_q : ex_mem_payload;
    
 // Forwarding controls to ID

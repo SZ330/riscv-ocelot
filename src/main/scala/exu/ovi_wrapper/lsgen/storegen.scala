@@ -23,6 +23,7 @@ extends Bundle with VecLSGenConstants {
   val is_fake  = Bool()    // must ignore (since BOOM doesn't support masked stores)
   val misaligned = Bool()
   val last     = Bool()    // last element in sequence
+  val elem_idx = UInt(ELEM_IDX_W.W) // absolute element index (segment index if nf>1) of the first element in this packet
   val uop      = new MicroOp()
 }
 
@@ -166,6 +167,7 @@ extends Module with VecLSGenConstants {
   bypass_packet.is_fake    := true.B   // fake store
   bypass_packet.misaligned := DontCare
   bypass_packet.last       := true.B   // assert end
+  bypass_packet.elem_idx   := 0.U
   bypass_packet.uop        := config_info.uop
   
   // BYPASS case (no output but assert last)

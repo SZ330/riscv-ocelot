@@ -29,6 +29,14 @@ module tt_lq #(
    input  logic                          i_id_mem_commitable,
    input  logic                          i_id_mem_poisoned,
  
+   // Vector memory fault side-band: elements >= k of loads with this sb_id must not be merged into the destination
+   input  logic                          i_mem_fault_valid,
+   input  logic [4:0]                    i_mem_fault_sb_id,
+   input  logic [13:0]                   i_mem_fault_elem,
+   input  logic                          i_fault_clr_valid,  // sb_id re-issued: forget any stale fault
+   input  logic [4:0]                    i_fault_clr_sb_id,
+   input  logic [13:0]                   i_skidbuf_lqelem_1c, // absolute element index of lane 0 of the (vector load) lq entry
+
    input  logic                          i_vecld_elem_sent,
    input  logic                          i_vecld_idx_last,
    input  logic [LQ_DEPTH_LOG2-1:0]      i_vecld_id,
@@ -508,21 +516,53 @@ if (INCL_VEC == 1) begin: GenInclVec
    assign rsp_entry_match_0_2 = (i_data_vld_0 & ~i_data_vld_cancel_0 & i_data_vld_2 & ~i_data_vld_cancel_2 & (i_data_resp_id_0[LQ_DEPTH_LOG2-1:0] == i_data_resp_id_2[LQ_DEPTH_LOG2-1:0]));
    assign rsp_entry_match_1_2 = (i_data_vld_1 & ~i_data_vld_cancel_1 & i_data_vld_2 & ~i_data_vld_cancel_2 & (i_data_resp_id_1[LQ_DEPTH_LOG2-1:0] == i_data_resp_id_2[LQ_DEPTH_LOG2-1:0]));
 
+   // ---- vector memory fault side-band (per sb_id table + per lq entry element base) ----
+   typedef struct packed { logic valid; logic [13:0] elem; logic [13:0] base; } fault_clip_s;
+   logic [31:0]       mf_valid;
+   logic [31:0][13:0] mf_elem;
+   logic [LQ_DEPTH-1:0][13:0] lq_elem_base;
+   always_ff @(posedge i_clk) begin
+      if (!i_reset_n) begin
+         mf_valid <= '0;
+      end else begin
+         if (i_fault_clr_valid)  mf_valid[i_fault_clr_sb_id] <= 1'b0;
+         if (i_mem_fault_valid)  mf_valid[i_mem_fault_sb_id] <= 1'b1;   // set wins over a same-cycle clear
+      end
+      if (i_mem_fault_valid) mf_elem[i_mem_fault_sb_id] <= i_mem_fault_elem;
+      if (i_skidbuf_lqvld_1c) lq_elem_base[i_skidbuf_lqid_1c] <= i_skidbuf_lqelem_1c;
+   end
+   // only return port 0 is used by the VPU (ports 1/2 are tied off), but keep all three symmetric
+   fault_clip_s fault_clip_0, fault_clip_1, fault_clip_2;
+   function automatic fault_clip_s mk_clip(input logic [DATA_REQ_ID_WIDTH-1:0] rid);
+      logic [4:0]  sbi;
+      fault_clip_s c;
+      begin
+         sbi = o_lq_broadside_info[rid[LQ_DEPTH_LOG2-1:0]].sb_id;
+         c.valid = mf_valid[sbi];
+         c.elem  = mf_elem[sbi];
+         c.base  = lq_elem_base[rid[LQ_DEPTH_LOG2-1:0]];
+         return c;
+      end
+   endfunction
+   assign fault_clip_0 = mk_clip(i_data_resp_id_0);
+   assign fault_clip_1 = mk_clip(i_data_resp_id_1);
+   assign fault_clip_2 = mk_clip(i_data_resp_id_2);
+
    // Write data for vector loads
    assign ret_vecld_vld_0   = o_lq_broadside_info[i_data_resp_id_0[LQ_DEPTH_LOG2-1:0]].vec_load;
-   assign {lq_fifo_vecld_write_data_mask_0, lq_fifo_vecld_write_data_0} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_0[LQ_DEPTH_LOG2-1:0]], i_data_rddata_0, i_data_resp_id_0);
+   assign {lq_fifo_vecld_write_data_mask_0, lq_fifo_vecld_write_data_0} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_0[LQ_DEPTH_LOG2-1:0]], i_data_rddata_0, i_data_resp_id_0, fault_clip_0);
    assign lq_fifo_vecld_hold_data_mask_0 = ~(lq_fifo_vecld_write_data_mask_0 | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_0_1}} & lq_fifo_vecld_write_data_mask_1) | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_0_2}} & lq_fifo_vecld_write_data_mask_2));
    
    assign ret_vecld_vld_1 = o_lq_broadside_info[i_data_resp_id_1[LQ_DEPTH_LOG2-1:0]].vec_load;;
-   assign {lq_fifo_vecld_write_data_mask_1, lq_fifo_vecld_write_data_1} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_1[LQ_DEPTH_LOG2-1:0]], i_data_rddata_1, i_data_resp_id_1);
+   assign {lq_fifo_vecld_write_data_mask_1, lq_fifo_vecld_write_data_1} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_1[LQ_DEPTH_LOG2-1:0]], i_data_rddata_1, i_data_resp_id_1, fault_clip_1);
    assign lq_fifo_vecld_hold_data_mask_1 = ~(lq_fifo_vecld_write_data_mask_1 | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_0_1}} & lq_fifo_vecld_write_data_mask_0) | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_1_2}} & lq_fifo_vecld_write_data_mask_2));
       
    assign ret_vecld_vld_2 = o_lq_broadside_info[i_data_resp_id_2[LQ_DEPTH_LOG2-1:0]].vec_load;;
-   assign {lq_fifo_vecld_write_data_mask_2, lq_fifo_vecld_write_data_2} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_2[LQ_DEPTH_LOG2-1:0]], i_data_rddata_2, i_data_resp_id_2);
+   assign {lq_fifo_vecld_write_data_mask_2, lq_fifo_vecld_write_data_2} = get_vecld_data(lq_broadside_data_value[i_data_resp_id_2[LQ_DEPTH_LOG2-1:0]], i_data_rddata_2, i_data_resp_id_2, fault_clip_2);
    assign lq_fifo_vecld_hold_data_mask_2 = ~(lq_fifo_vecld_write_data_mask_2 | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_0_2}} & lq_fifo_vecld_write_data_mask_0) | 
                                              ({LD_DATA_WIDTH_BITS{rsp_entry_match_1_2}} & lq_fifo_vecld_write_data_mask_1));
@@ -559,6 +599,7 @@ if (INCL_VEC == 1) begin: GenInclVec
       input logic [LQ_DATA_WIDTH-1:0]      lq_data;
       input logic [LD_DATA_WIDTH_BITS-1:0] return_data;
       input logic [DATA_REQ_ID_WIDTH-1:0]  return_id;
+      input fault_clip_s                   clip;
    
       logic                                    vecld_128;
       logic [$clog2(LD_DATA_WIDTH_BITS/8)-1:0] vecld_idx;
@@ -593,7 +634,9 @@ if (INCL_VEC == 1) begin: GenInclVec
          // Final return data after gating with mask
          for (int i=0; i<(LD_DATA_WIDTH_BITS/8); i++) begin
             //vec_load_vrf_wrdata[(8*i)+:8]      = vec_load_aligned_data[(8*i)+:8];
-            vec_load_vrf_wrdata_mask[(8*i)+:8] = {8{vec_load_vrf_wrdata_byten[i] & ~vecld_mask[i]}};
+            // Memory fault: lane element index (base + lane) >= k must keep the old destination contents
+            vec_load_vrf_wrdata_mask[(8*i)+:8] = {8{vec_load_vrf_wrdata_byten[i] & ~vecld_mask[i] &
+                                                    ~(clip.valid & ((15'(clip.base) + 15'(vecld_128 ? (i >> vecld_sz[1:0]) : 0)) >= 15'(clip.elem)))}};
          end
             
          return {vec_load_vrf_wrdata_mask, vec_load_vrf_wrdata};

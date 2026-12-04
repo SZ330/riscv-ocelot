@@ -186,6 +186,10 @@ extends Module with VecLSGenConstants {
   val vstart_last_inc = ((vstart_dist & (vstart_dist - 1.U)) === 0.U) // if the distance is 1-hot, then only 1 jump away from vstart
   val vstart_skip_enc = PriorityEncoder(vstart_dist) // jump by power of 2
 
+  // absolute element index / vaddr of the (single) element of a non-fake packet (for precise vector exceptions)
+  io.load_packet.bits.elem_idx := (current_v_group_id << el_mask_width) | current_el_id
+  io.load_packet.bits.vaddr    := io.load_packet.bits.addr
+
   // ======== State Machine ========
 
   switch(state) {

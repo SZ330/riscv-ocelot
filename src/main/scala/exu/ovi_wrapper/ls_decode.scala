@@ -34,6 +34,7 @@ trait VecLSGenConstants {
   val MASK_W_SIZE  = log2Ceil(MASK_W)
   val EL_ID_W      = log2Ceil(VLEN/8)   // should be 11 in OVI (add padding)
   val VSTART_W     = log2Ceil(8*VLEN/8) // should be 13 in OVI (add padding)
+  val ELEM_IDX_W   = 14                 // width of an absolute architectural element index (matches OVI completed_vstart)
 }
 
 class ConfigInfo(override val VLEN: Int, override val DMEM_WIDTH: Int)(implicit p: Parameters)

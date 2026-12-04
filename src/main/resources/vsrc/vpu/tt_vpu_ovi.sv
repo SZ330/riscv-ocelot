@@ -24,6 +24,7 @@ module tt_vpu_ovi #(
   output logic        completed_vxsat,
   output logic [13:0] completed_vstart,
   output logic        completed_illegal,
+  output logic        issue_illegal,
 
   output logic         store_valid,
   output logic [511:0] store_data,
@@ -34,6 +35,12 @@ module tt_vpu_ovi #(
   input  logic         load_valid,
   input  logic [63:0]  load_mask,
   input  logic         load_mask_valid,
+
+  // Vector load memory-fault side-band (from the LSU fault descriptor): elements >= mem_fault_elem (absolute index in
+  // units of the load's EEW; segment loads: segment index) of the load with sb_id mem_fault_sb_id are never merged into vd.
+  input  logic         mem_fault_valid,
+  input  logic [4:0]   mem_fault_sb_id,
+  input  logic [13:0]  mem_fault_elem,
 
   output logic         memop_sync_start,
   input  logic         memop_sync_end,
@@ -167,6 +174,7 @@ module tt_vpu_ovi #(
   tt_briscv_pkg::mem_skidbuf_s ex_mem_payload;
   wire                         ex_mem_vld           ;
 
+  logic [13:0]                 ex_vecld_elem_base;
   logic                        ex_mem_lqvld_1c;
   logic [31:0]                 ex_mem_lqdata_1c;
   logic [LQ_DEPTH_LOG2-1:0]    ex_mem_lqid_1c;
@@ -205,6 +213,11 @@ module tt_vpu_ovi #(
   logic mask_fsm_stall;
   logic store_fsm_stall;
   logic ocelot_read_req;
+  logic id_read_req;            // read request from tt_id (legal instructions)
+  logic read_issue_illegal;
+  logic illegal_consume;
+  logic illegal_pend_valid;     // an illegal instruction waiting to be reported on completed_*
+  logic [4:0] illegal_pend_sb_id;
 
   logic        read_valid;
   logic [31:0] read_issue_inst;
@@ -309,6 +322,7 @@ module tt_vpu_ovi #(
     .issue_vcsr(issue_vcsr),
     .issue_vcsr_lmulb2(issue_vcsr_lmulb2),
     .issue_valid(issue_valid),
+    .issue_illegal(issue_illegal),
 
     .dispatch_sb_id(dispatch_sb_id),
     .dispatch_next_senior(dispatch_next_senior),
@@ -328,11 +342,32 @@ module tt_vpu_ovi #(
     .read_issue_scalar_opnd(read_issue_scalar_opnd),
     .read_issue_vcsr(read_issue_vcsr),
     .read_issue_vcsr_lmulb2(read_issue_vcsr_lmulb2),
+    .read_issue_illegal(read_issue_illegal),
 
     .read_issue_state(read_issue_state)
   );
 
   assign issue_credit = read_valid && ocelot_read_req;
+
+  // Illegal vector instruction check at issue (vtype.vill, reserved encodings, EMUL/alignment/overlap, vstart rules)
+  // CSRFile only flags vill for some reserved vtype values; also treat LMUL < SEW/ELEN (ELEN=64) as vill.
+  logic issue_vtype_reserved;
+  assign issue_vtype_reserved = issue_vcsr_lmulb2 && ({1'b0, issue_vcsr[38:36]} + (4'd8 - {1'b0, issue_vcsr_lmulb2, issue_vcsr[35:34]}) > 4'd3);
+  tt_vec_illegal u_vec_illegal (
+    .i_inst  (issue_inst),
+    .i_vill  (issue_vcsr[39] | issue_vtype_reserved),
+    .i_vsew  (issue_vcsr[38:36]),
+    .i_vlmul ({issue_vcsr_lmulb2, issue_vcsr[35:34]}),
+    .i_vstart(issue_vcsr[13:0]),
+    .o_illegal(issue_illegal)
+  );
+
+  // Illegal instructions bypass tt_id: once they are SENIOR (oldest, non-speculative) they are consumed from the
+  // fifo and reported on completed_* with completed_illegal=1 (no vreg write, no memop sync). KILLed ones are dropped.
+  assign illegal_consume = read_valid && read_issue_illegal &&
+                           ((read_issue_state == tt_briscv_pkg::KILL) ||
+                            ((read_issue_state == tt_briscv_pkg::SENIOR) && !illegal_pend_valid));
+  assign ocelot_read_req = read_issue_illegal ? illegal_consume : id_read_req;
 
   tt_briscv_pkg::csr_t csr_de0, csr_ex0;
   assign csr_de0.v_vl    = read_issue_vcsr[$clog2(VLEN+1)-1+14:14];
@@ -374,8 +409,8 @@ module tt_vpu_ovi #(
     .i_if_instrn                           (read_issue_inst),       
     .i_if_pc                               ('0),           
     .i_if_scalar_opnd                      (read_issue_scalar_opnd),
-    .i_if_instrn_rts                       (read_valid),    
-    .o_id_instrn_rtr                       (ocelot_read_req),    
+    .i_if_instrn_rts                       (read_valid && !read_issue_illegal),
+    .o_id_instrn_rtr                       (id_read_req),    
 
     .o_id_type                             (id_type),          
     .o_id_immed_op                         (id_immed_op),     
@@ -548,6 +583,7 @@ module tt_vpu_ovi #(
     .o_ex_mem_lqdata_2c     (ex_mem_lqdata_2c    ),
     
     .o_ex_mem_payload       (ex_mem_payload      ),
+    .o_ex_vecld_elem_base   (ex_vecld_elem_base  ),
     .o_ex_mem_vld           (ex_mem_vld          ),
     
     // Debug
@@ -682,6 +718,13 @@ tt_lq #(
   .dispatch_kill(dispatch_kill),
 
   .i_bypass_disable (1'b0),
+
+  .i_mem_fault_valid  (mem_fault_valid),
+  .i_mem_fault_sb_id  (mem_fault_sb_id),
+  .i_mem_fault_elem   (mem_fault_elem),
+  .i_fault_clr_valid  (issue_valid),
+  .i_fault_clr_sb_id  (issue_sb_id),
+  .i_skidbuf_lqelem_1c(ex_vecld_elem_base),
 
   .i_vecld_elem_sent(ex_mem_payload.vecldst_vld & 
                     ex_mem_payload.mem_load    &
@@ -1046,10 +1089,10 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
   always @(posedge clk) begin
     if(!reset_n)
       scalar_opnd_reg <= 0;
-    else if(ocelot_read_req && read_valid)
+    else if(id_read_req && read_valid && !read_issue_illegal)
       scalar_opnd_reg <= read_issue_scalar_opnd;
   end
-  assign scalar_opnd = (ocelot_read_req && read_valid) ? read_issue_scalar_opnd : scalar_opnd_reg;
+  assign scalar_opnd = (id_read_req && read_valid && !read_issue_illegal) ? read_issue_scalar_opnd : scalar_opnd_reg;
 
   lrm_model lrm (
     .clk(clk),
@@ -1236,6 +1279,29 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
       completed_vxsat <= sb_completed_vxsat;
       completed_vstart <= 0;
       completed_illegal <= 0;
+      // illegal instruction completion (slot not used by a regular completion)
+      if (!sb_completed_valid && illegal_pend_valid) begin
+        completed_valid <= 1'b1;
+        completed_sb_id <= illegal_pend_sb_id;
+        completed_fflags <= '0;
+        completed_dest_reg <= '0;
+        completed_vxsat <= 1'b0;
+        completed_illegal <= 1'b1;
+      end
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!reset_n) begin
+      illegal_pend_valid <= 1'b0;
+      illegal_pend_sb_id <= '0;
+    end else begin
+      if (!sb_completed_valid && illegal_pend_valid)
+        illegal_pend_valid <= 1'b0;
+      if (illegal_consume && (read_issue_state == tt_briscv_pkg::SENIOR)) begin
+        illegal_pend_valid <= 1'b1;
+        illegal_pend_sb_id <= read_issue_sb_id;
+      end
     end
   end
 

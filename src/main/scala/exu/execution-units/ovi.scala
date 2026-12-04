@@ -177,6 +177,17 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val debug_wb_vec_wdata = Output(UInt((vLen * 8).W))
   val debug_wb_vec_wmask = Output(UInt(8.W))
 
+  // fault-only-first load that hit a fault at element k>0: shrink vl to k, applied by the core at ROB commit
+  val set_vl_ff    = Output(Valid(new Bundle {
+    val rob_idx = UInt(robAddrSz.W)
+    val vl      = UInt(log2Up(maxVLMax + 1).W)
+  }))
+  val xcpt         = Output(Valid(new Exception)) // vector exception of a completing uop, for the ROB
+  val xcpt_vstart  = Output(UInt(log2Ceil(vLen+1).W))
+  val xcpt_has_vstart = Output(Bool())
+  val commit_valid = Input(Vec(coreWidth, Bool()))   // ROB commit of this cycle (vec uops only matter)
+  val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
+
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
 }
 
@@ -244,9 +255,38 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   vec_config_unit.io.req.noenq()
   ovi_wrapper.io.req.noenq()
 
-  when(req_queue_uopc_is_vec) {
+  // vstart != 0 is only ever seen by one vector instruction (the first after csrw vstart / a trap). CSR vstart is
+  // cleared at ROB commit (not at issue), so such an instruction is issued only when it is the ROB head (it can no
+  // longer be squashed) and younger vector instructions wait until the clear has happened.
+  val vstart_busy = RegInit(false.B)
+  val vstart_nz   = io.core.vstart =/= 0.U
+  val vstart_block = req_queue_uopc_is_vec && (
+    vstart_busy || (vstart_nz && req_queue.io.deq.bits.uop.rob_idx =/= io.core.rob_head_idx))
+  when (io.core.exception) {
+    vstart_busy := false.B
+  } .elsewhen (req_queue_uopc_is_vec && req_queue.io.deq.fire && vstart_nz) {
+    vstart_busy := true.B
+  } .elsewhen (!vstart_nz) {
+    vstart_busy := false.B
+  }
+
+  // Fault-only-first loads can shrink vl (applied at their commit): younger instructions must not issue with a stale
+  // vl, so everything behind an ff load waits until it commits (or is flushed).
+  val deq_inst   = req_queue.io.deq.bits.uop.inst
+  val deq_is_ff  = req_queue_uopc_is_vec && deq_inst(6,0) === 7.U && deq_inst(27,26) === 0.U && deq_inst(24,20) === 16.U
+  val ff_busy    = RegInit(false.B)
+  val ff_rob_idx = Reg(UInt(robAddrSz.W))
+  val ff_committed = (0 until coreWidth).map(w => io.core.commit_valid(w) && io.core.commit_rob_idx(w) === ff_rob_idx).reduce(_||_)
+  when (io.core.exception || ff_committed) {
+    ff_busy := false.B
+  } .elsewhen (deq_is_ff && req_queue.io.deq.fire) {
+    ff_busy    := true.B
+    ff_rob_idx := req_queue.io.deq.bits.uop.rob_idx
+  }
+
+  when(req_queue_uopc_is_vec && !vstart_block && !ff_busy) {
     ovi_wrapper.io.req   <> req_queue.io.deq
-  }.elsewhen(req_queue_uopc_is_config && !ovi_wrapper.io.resp.valid) {
+  }.elsewhen(req_queue_uopc_is_config && !ovi_wrapper.io.resp.valid && !ff_busy) {
     vec_config_unit.io.req <> req_queue.io.deq
   }
 
@@ -258,16 +298,13 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
     ovi_wrapper.io.resp.nodeq()
   }
 
-  // force reset vstart for next vec instruction
-  when (
-    (req_queue_uopc_is_vec) &&
-    (req_queue.io.deq.fire) &&
-    (io.core.vstart =/= 0.U)
-  ) {
-    io.core.reset_vstart := true.B
-  }
+  // vstart is reset by the core when a non-trapping vector instruction commits (reset_vstart is unused now)
 
   ////////////////////////////////////////////////////////////////
 
   io.core.set_vxsat := ovi_wrapper.io.set_vxsat
+  io.core.set_vl_ff       := ovi_wrapper.io.set_vl_ff
+  io.core.xcpt            := ovi_wrapper.io.xcpt
+  io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
+  io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
 }

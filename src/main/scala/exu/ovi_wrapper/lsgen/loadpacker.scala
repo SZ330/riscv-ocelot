@@ -269,6 +269,21 @@ extends Module with VecLSGenConstants {
   io.load_packet.bits.dir    := stride_dir && !use_seg_constraint
   io.load_packet.bits.is_fof := io.start.bits.is_fof
 
+  // ======== Element index / vaddr of first active element (precise vector exceptions) ========
+  // mask_data bit i <-> element (ctr_past_off >> el_mask_off) + i (only meaningful without seg constraint)
+  val pkt_mask = current_mask_data & ((1.U << el_count) - 1.U)
+  val first_active_off = Mux(is_mask && !use_seg_constraint && (pkt_mask =/= 0.U), PriorityEncoder(pkt_mask), 0.U)
+  // CTR of the first active element, and its address (same formula as addr_off above)
+  val first_ctr = ctr_past_off + (first_active_off << el_mask_off)
+  val first_seg_id = (first_ctr >> seg_mask_off) & ((1.U << seg_mask_width) - 1.U)
+  val first_addr_off = Mux(
+    stride_dir,
+    -(((first_ctr & ~((1.U << seg_mask_width) - 1.U)) - first_seg_id) << eew_enc).asSInt,
+    ((first_ctr) << eew_enc).asSInt
+  )
+  io.load_packet.bits.elem_idx := (first_ctr >> el_mask_off)
+  io.load_packet.bits.vaddr    := (base_addr.asSInt + first_addr_off).asUInt
+
   // ======== Vstart Handling ========
   // need to re-align dmem offset to the new address after vstart
   val vstart_EEW_CTR = (vstart << el_mask_off)

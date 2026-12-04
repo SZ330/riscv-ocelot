@@ -113,6 +113,31 @@ class VGenReqHelp(val dataWidth: Int)(implicit p: Parameters) extends BoomBundle
   val Mask = Bits(32.W)
   // for cases where vl = 0 or last element is masked off
   val isFake = Bool()
+  // precise vector exceptions: absolute element index of the first active element of the packet
+  // (segment index for nf>1), and (loads only) the virtual address of that element
+  val elemIdx = UInt(14.W)
+  val elemAddr = UInt(64.W)
+}
+
+// first memory fault of a vector load/store instruction (lowest faulting element), pulsed once per instruction
+class VGenFault(implicit p: Parameters) extends BoomBundle()(p)
+{
+  val sbId     = Bits(5.W)
+  val cause    = Bits(4.W)                  // 4/5/13 (loads), 6/7/15 (stores)
+  val badvaddr = UInt(coreMaxAddrBits.W)    // virtual address of the first active faulting element
+  val elemIdx  = UInt(14.W)                 // architectural element index k (vstart on trap)
+  val isLoad   = Bool()
+}
+
+// a vector load packet that was suppressed because of a fault: the VPU must still be told the packet returned
+// (as masked off) so it does not wait for it and leaves the destination elements untouched
+class VGenFakeRet(implicit p: Parameters) extends BoomBundle()(p)
+{
+  val elemID     = Bits(8.W)
+  val vRegID     = Bits(5.W)
+  val sbId       = Bits(5.W)
+  val elemOffset = Bits(6.W)
+  val elemCount  = Bits(7.W)
 }
 
 class VGenIO(implicit p: Parameters) extends BoomBundle()(p)
@@ -121,6 +146,8 @@ class VGenIO(implicit p: Parameters) extends BoomBundle()(p)
   val req       = Flipped(new DecoupledIO(new FuncUnitResp(coreDataBits)))
   val reqHelp   = Flipped (new ValidIO(new VGenReqHelp(0)))
   val resp    = new ValidIO(new VGenResp(coreDataBits))
+  val fault   = new ValidIO(new VGenFault)      // precise memory exception descriptor (LSU -> OviWrapper)
+  val fakeRet = new ValidIO(new VGenFakeRet)    // suppressed load packet (LSU -> OviWrapper)
 }
 
 class BoomDCacheReq(implicit p: Parameters) extends BoomBundle()(p)
@@ -286,6 +313,9 @@ class DLQEntry(implicit p: Parameters) extends BoomBundle()(p)
   val Mask = Bits(32.W)
   // fake entry
   val isFake = Bool()
+  // precise vector exceptions
+  val elemIdx = UInt(14.W)
+  val elemAddr = UInt(64.W) // virtual address of first active element
 }
 
 class STQEntry(implicit p: Parameters) extends BoomBundle()(p)
@@ -317,6 +347,8 @@ class DSQEntry(implicit p: Parameters) extends BoomBundle()(p)
   val last                = Bool()
   val succeeded           = Bool() // D$ has ack'd this, we don't need to maintain this anymore
   val isFake              = Bool()
+  val elemIdx             = UInt(14.W) // precise vector exceptions: element index of first element
+  val vaddr               = UInt(coreMaxAddrBits.W) // virtual address before translation (addr.bits is overwritten by the paddr)
 }
 
 class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
@@ -652,6 +684,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     dsq(dsq_tail).bits.sbId := io.core.VGen.reqHelp.bits.sbId
     // corner case 
     dsq(dsq_tail).bits.isFake := io.core.VGen.reqHelp.bits.isFake
+    dsq(dsq_tail).bits.elemIdx := io.core.VGen.reqHelp.bits.elemIdx
+    dsq(dsq_tail).bits.vaddr   := io.core.VGen.req.bits.addr
   }
   
   val dlq_full = WireInit(false.B)
@@ -682,6 +716,8 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     dlq(dlq_tail).bits.isMask := io.core.VGen.reqHelp.bits.isMask
     dlq(dlq_tail).bits.Mask := io.core.VGen.reqHelp.bits.Mask
     dlq(dlq_tail).bits.isFake := io.core.VGen.reqHelp.bits.isFake
+    dlq(dlq_tail).bits.elemIdx := io.core.VGen.reqHelp.bits.elemIdx
+    dlq(dlq_tail).bits.elemAddr := io.core.VGen.reqHelp.bits.elemAddr
     when (io.core.VGen.reqHelp.bits.isFake) {            // TODO: this might be redundant
       dlq(dlq_tail).bits.addr.valid := true.B
       dlq(dlq_tail).bits.addr_is_virtual := false.B
@@ -793,7 +829,21 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   val ldq_commit_e = ldq(ldq_v_head)
   // dlq entry to be sent to dmem, not exactly aligned with ldq_commit_e when it's a fake entry
   val dlq_commit_e = dlq(dlq_execute_head)
-  
+
+  // ---- precise vector memory exceptions: sticky "skip" state ----
+  // After the first faulting entry of an instruction (sbId), every later entry of the same sbId (up to and
+  // including the one with bits.last) is turned into a fake entry at the TLB head WITHOUT a DTLB request, so
+  // elements >= k never touch memory / the destination registers. Cleared after the last entry (or reset).
+  val dsq_skip_v  = RegInit(false.B)
+  val dsq_skip_sb = RegInit(0.U(5.W))
+  val dlq_skip_v  = RegInit(false.B)
+  val dlq_skip_sb = RegInit(0.U(5.W))
+  val dsq_skip_match = dsq_tlb_e.valid && dsq_skip_v && (dsq_tlb_e.bits.sbId === dsq_skip_sb)
+  val dlq_skip_match = dlq_tlb_e.valid && dlq_skip_v && (dlq_tlb_e.bits.sbId === dlq_skip_sb)
+  // entry that is not fake yet and must become fake now
+  val dsq_skip_now = dsq_skip_match && !dsq_tlb_e.bits.isFake
+  val dlq_skip_now = dlq_skip_match && !dlq_tlb_e.bits.isFake
+
 
 
   // -----------------------
@@ -1087,7 +1137,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     dtlb.io.req(w).bits.prv         := io.ptw.status.prv
     }
     else if (w == memWidth) {
-      dtlb.io.req(w).valid := dsq_tlb_e.valid && (dsq_tlb_e.bits.addr_is_virtual || !dsq_tlb_e.bits.addr.valid) && !dsq_tlb_e.bits.isFake
+      dtlb.io.req(w).valid := dsq_tlb_e.valid && (dsq_tlb_e.bits.addr_is_virtual || !dsq_tlb_e.bits.addr.valid) && !dsq_tlb_e.bits.isFake && !dsq_skip_now
       dtlb.io.req(w).bits.vaddr       := dsq_tlb_e.bits.addr.bits
       dtlb.io.req(w).bits.size        := dsq_tlb_e.bits.uop.mem_size
       dtlb.io.req(w).bits.cmd         := dsq_tlb_e.bits.uop.mem_cmd
@@ -1096,7 +1146,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       dtlb.io.req(w).bits.prv         := io.ptw.status.prv
     }
     else {
-      dtlb.io.req(w).valid := dlq_tlb_e.valid && (dlq_tlb_e.bits.addr_is_virtual || !dlq_tlb_e.bits.addr.valid)  && !dlq_tlb_e.bits.isFake
+      dtlb.io.req(w).valid := dlq_tlb_e.valid && (dlq_tlb_e.bits.addr_is_virtual || !dlq_tlb_e.bits.addr.valid)  && !dlq_tlb_e.bits.isFake && !dlq_skip_now
       dtlb.io.req(w).bits.vaddr       := dlq_tlb_e.bits.addr.bits
       dtlb.io.req(w).bits.size        := dlq_tlb_e.bits.uop.mem_size
       dtlb.io.req(w).bits.cmd         := dlq_tlb_e.bits.uop.mem_cmd
@@ -1163,6 +1213,50 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
   val exe_tlb_miss  = widthMap(w => dtlb.io.req(w).valid && (dtlb.io.resp(w).miss || !dtlb.io.req(w).ready))
   val dsq_tlb_miss = dtlb.io.req(memWidth).valid && (dtlb.io.resp(memWidth).miss || !dtlb.io.req(memWidth).ready)  //KYnew
   val dlq_tlb_miss = dtlb.io.req(memWidth+1).valid && (dtlb.io.resp(memWidth+1).miss || !dtlb.io.req(memWidth+1).ready)  //KYnew
+
+  // ---- precise vector memory exceptions: DTLB results of the dsq/dlq TLB-head entries ----
+  // (loads: pf.ld/ae.ld/ma.ld, stores: pf.st/ae.st/ma.st; never on a miss)
+  val dsq_resp = dtlb.io.resp(memWidth)
+  val dlq_resp = dtlb.io.resp(memWidth+1)
+  val dsq_xcpt = dtlb.io.req(memWidth).valid && !dsq_tlb_miss && (dsq_resp.pf.st || dsq_resp.ae.st || dsq_resp.ma.st)
+  val dlq_xcpt = dtlb.io.req(memWidth+1).valid && !dlq_tlb_miss && (dlq_resp.pf.ld || dlq_resp.ae.ld || dlq_resp.ma.ld)
+  val dsq_xcpt_cause = Mux(dsq_resp.ma.st, rocket.Causes.misaligned_store.U,
+                       Mux(dsq_resp.pf.st, rocket.Causes.store_page_fault.U, rocket.Causes.store_access.U))
+  val dlq_xcpt_cause = Mux(dlq_resp.ma.ld, rocket.Causes.misaligned_load.U,
+                       Mux(dlq_resp.pf.ld, rocket.Causes.load_page_fault.U, rocket.Causes.load_access.U))
+  // a (late) fault descriptor is held in a small queue per source so it is never lost
+  val dsq_fault_q = Module(new Queue(new VGenFault, 2, flow = true)) // flow: no extra cycle of latency
+  val dlq_fault_q = Module(new Queue(new VGenFault, 2, flow = true)) // flow: no extra cycle of latency
+  dsq_fault_q.io.enq.valid         := dsq_xcpt
+  dsq_fault_q.io.enq.bits.sbId     := dsq_tlb_e.bits.sbId
+  dsq_fault_q.io.enq.bits.cause    := dsq_xcpt_cause
+  dsq_fault_q.io.enq.bits.badvaddr := dsq_tlb_e.bits.vaddr
+  dsq_fault_q.io.enq.bits.elemIdx  := dsq_tlb_e.bits.elemIdx
+  dsq_fault_q.io.enq.bits.isLoad   := false.B
+  dlq_fault_q.io.enq.valid         := dlq_xcpt
+  dlq_fault_q.io.enq.bits.sbId     := dlq_tlb_e.bits.sbId
+  dlq_fault_q.io.enq.bits.cause    := dlq_xcpt_cause
+  dlq_fault_q.io.enq.bits.badvaddr := dlq_tlb_e.bits.elemAddr
+  dlq_fault_q.io.enq.bits.elemIdx  := dlq_tlb_e.bits.elemIdx
+  dlq_fault_q.io.enq.bits.isLoad   := true.B
+  assert(!(dsq_xcpt && !dsq_fault_q.io.enq.ready), "[lsu] vector store fault queue overflow")
+  assert(!(dlq_xcpt && !dlq_fault_q.io.enq.ready), "[lsu] vector load fault queue overflow")
+  val vfault_arb = Module(new RRArbiter(new VGenFault, 2))
+  vfault_arb.io.in(0) <> dlq_fault_q.io.deq
+  vfault_arb.io.in(1) <> dsq_fault_q.io.deq
+  vfault_arb.io.out.ready := true.B
+  io.core.VGen.fault.valid := vfault_arb.io.out.valid
+  io.core.VGen.fault.bits  := vfault_arb.io.out.bits
+
+  // suppressed vector load packets (faulting one + skipped ones), returned to the VPU as masked off
+  val dlq_fake_now = dlq_xcpt || dlq_skip_now
+  io.core.VGen.fakeRet.valid           := dlq_fake_now
+  io.core.VGen.fakeRet.bits.elemID     := dlq_tlb_e.bits.elemID
+  io.core.VGen.fakeRet.bits.vRegID     := dlq_tlb_e.bits.vRegID
+  io.core.VGen.fakeRet.bits.sbId       := dlq_tlb_e.bits.sbId
+  io.core.VGen.fakeRet.bits.elemOffset := dlq_tlb_e.bits.elemOffset
+  io.core.VGen.fakeRet.bits.elemCount  := dlq_tlb_e.bits.elemCount
+
   val exe_tlb_paddr = widthMap(w => Cat(dtlb.io.resp(w).paddr(paddrBits-1,corePgIdxBits),
                                         exe_tlb_vaddr(w)(corePgIdxBits-1,0)))
   val dsq_tlb_paddr = Cat(dtlb.io.resp(memWidth).paddr(paddrBits-1,corePgIdxBits), dsq_tlb_e.bits.addr.bits(corePgIdxBits-1, 0)) //KYnew, placeholder 
@@ -1341,21 +1435,51 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
     }
 
     when (dtlb.io.req(memWidth).valid) {
-      dsq(dsq_tlb_head).bits.addr.valid := !pf_st_dsq
+      // a faulting entry becomes fake (see precise vector exceptions above), so addr.valid never hangs the queue
+      dsq(dsq_tlb_head).bits.addr.valid := true.B
       dsq(dsq_tlb_head).bits.addr.bits  := Mux(dsq_tlb_miss, dsq(dsq_tlb_head).bits.addr.bits, dsq_tlb_paddr)
       dsq(dsq_tlb_head).bits.addr_is_virtual := dsq_tlb_miss     
     }
   
-    dsq_tlb_head := Mux(((dtlb.io.req(memWidth).valid && !dsq_tlb_miss) || (dsq(dsq_tlb_head).valid && dsq(dsq_tlb_head).bits.isFake)), WrapInc(dsq_tlb_head, numDsqEntries), dsq_tlb_head)
+    val dsq_tlb_adv = ((dtlb.io.req(memWidth).valid && !dsq_tlb_miss) || (dsq(dsq_tlb_head).valid && dsq(dsq_tlb_head).bits.isFake) || dsq_skip_now)
+    dsq_tlb_head := Mux(dsq_tlb_adv, WrapInc(dsq_tlb_head, numDsqEntries), dsq_tlb_head)
+
+    // precise vector exceptions (stores): fault or skip -> entry is turned into a fake entry (no dmem access)
+    when (dsq_xcpt || dsq_skip_now) {
+      dsq(dsq_tlb_head).bits.isFake := true.B
+    }
+    // sticky skip: clear after the last entry of the instruction, set by the first fault if more entries follow
+    when (dsq_tlb_adv && dsq_skip_match && dsq_tlb_e.bits.last) {
+      dsq_skip_v := false.B
+    }
+    when (dsq_xcpt && !dsq_tlb_e.bits.last) {
+      dsq_skip_v  := true.B
+      dsq_skip_sb := dsq_tlb_e.bits.sbId
+    }
     
     
     when (dtlb.io.req(memWidth+1).valid) {
-      dlq(dlq_tlb_head).bits.addr.valid := !pf_st_dlq
+      // a faulting entry becomes fake (see precise vector exceptions above), so addr.valid never hangs the queue
+      dlq(dlq_tlb_head).bits.addr.valid := true.B
       dlq(dlq_tlb_head).bits.addr.bits  := Mux(dlq_tlb_miss, dlq(dlq_tlb_head).bits.addr.bits, dlq_tlb_paddr)
       dlq(dlq_tlb_head).bits.addr_is_virtual := dlq_tlb_miss     
     }
   
-    dlq_tlb_head := Mux(((dtlb.io.req(memWidth+1).valid && !dlq_tlb_miss) || (dlq(dlq_tlb_head).valid && dlq(dlq_tlb_head).bits.isFake)), WrapInc(dlq_tlb_head, numDlqEntries), dlq_tlb_head)
+    val dlq_tlb_adv = ((dtlb.io.req(memWidth+1).valid && !dlq_tlb_miss) || (dlq(dlq_tlb_head).valid && dlq(dlq_tlb_head).bits.isFake) || dlq_skip_now)
+    dlq_tlb_head := Mux(dlq_tlb_adv, WrapInc(dlq_tlb_head, numDlqEntries), dlq_tlb_head)
+
+    // precise vector exceptions (loads): fault or skip -> entry is turned into a fake entry (no dmem access);
+    // its fake return to the VPU is sent through io.core.VGen.fakeRet
+    when (dlq_xcpt || dlq_skip_now) {
+      dlq(dlq_tlb_head).bits.isFake := true.B
+    }
+    when (dlq_tlb_adv && dlq_skip_match && dlq_tlb_e.bits.last) {
+      dlq_skip_v := false.B
+    }
+    when (dlq_xcpt && !dlq_tlb_e.bits.last) {
+      dlq_skip_v  := true.B
+      dlq_skip_sb := dlq_tlb_e.bits.sbId
+    }
 
     //-------------------------------------------------------------
     // Write data into the STQ
@@ -2285,10 +2409,18 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
       .otherwise // exception
     {
       stq_tail := stq_commit_head
+      // a vector store that faulted (or whose older instruction trapped) already ran through the dsq and may have
+      // been skipped by the execute/vector heads: rewind so that they do not point past the rolled-back tail
+      when (stq_execute_head =/= stq_commit_head && !IsOlder(stq_execute_head, stq_commit_head, stq_head)) {
+        stq_execute_head := stq_commit_head
+      }
+      stq_v_head := stq_commit_head
 
       for (i <- 0 until numStqEntries)
       {
-        when (!stq(i).bits.committed && !stq(i).bits.succeeded)
+        // uncommitted vector stores that already 'succeeded' in the dsq belong to the trapping instruction (all
+        // older instructions have committed): kill them too
+        when (!stq(i).bits.committed && (!stq(i).bits.succeeded || stq(i).bits.isVector))
         {
           stq(i).valid           := false.B
           stq(i).bits.addr.valid := false.B

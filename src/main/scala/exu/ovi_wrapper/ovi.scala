@@ -47,6 +47,18 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     // bits = ROB index of the completing uop; the core applies it to the CSR only at ROB commit.
     val set_vxsat = Output(Valid(UInt(robAddrSz.W)))
 
+    // precise vector exception of a completing uop (illegal instruction or vector memory fault).
+    // bits.uop is the completing uop; reported to the ROB, which takes it when the uop reaches the head.
+    val xcpt         = Output(Valid(new Exception))
+    val xcpt_vstart  = Output(UInt(log2Ceil(vLen+1).W)) // faulting element index (memory faults)
+    val xcpt_has_vstart = Output(Bool())                // trap must set CSR vstart = xcpt_vstart
+
+    // fault-only-first load that hit a fault at element k>0: shrink vl to k (core applies it at ROB commit)
+    val set_vl_ff = Output(Valid(new Bundle {
+      val rob_idx = UInt(robAddrSz.W)
+      val vl      = UInt(log2Up(maxVLMax + 1).W)
+    }))
+
     val core = new Bundle {
       val rob_pnr_idx  = Input(UInt(robAddrSz.W))
       val rob_head_idx = Input(UInt(robAddrSz.W))
@@ -92,6 +104,53 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   io.resp.bits.fflags.bits.flags := vpu.io.completed_fflags
   io.set_vxsat.valid := vpu.io.completed_valid && vpu.io.completed_vxsat
   io.set_vxsat.bits  := resp_uop.rob_idx
+
+  // illegal vector instruction: precise illegal-instruction exception (mtval = 0, BOOM's tval_valid convention);
+  // vstart is left untouched.
+  // vector memory fault (first faulting active element k reported by the LSU through vGenIO.fault, latched by
+  // sbId until the VPU completes that instruction): exception with cause/badvaddr of the fault and vstart = k.
+  // Illegal-instruction wins (an illegal instruction never reaches the LSU, so the two are exclusive anyway).
+  class VecMemFault extends Bundle {
+    val sbId  = UInt(5.W)
+    val cause = UInt(4.W)
+    val addr  = UInt(coreMaxAddrBits.W)
+    val idx   = UInt(14.W)
+  }
+  // two slots (only one outstanding vector memory instruction is expected; a second slot is just a safety margin)
+  val vfault_v    = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val vfault      = Reg(Vec(2, new VecMemFault))
+  val vfault_hit  = VecInit((0 until 2).map(i => vfault_v(i) && (vfault(i).sbId === vpu.io.completed_sb_id)))
+  val vfault_cur  = Mux(vfault_hit(0), vfault(0), vfault(1))
+  val vfault_done = vpu.io.completed_valid && !vpu.io.completed_illegal && vfault_hit.asUInt.orR
+  // unit-stride fault-only-first load (vle<eew>ff.v): inst[6:0]==0x07, mop(inst[27:26])==0, lumop(inst[24:20])==0b10000
+  val vfault_fof  = (resp_uop.inst(6, 0) === 7.U) && (resp_uop.inst(27, 26) === 0.U) && (resp_uop.inst(24, 20) === 16.U)
+  // fault at k>0: no trap, vl := k. fault at k==0: normal trap with vstart 0.
+  val vfault_trim = vfault_done && vfault_fof && (vfault_cur.idx =/= 0.U)
+  val vfault_trap = vfault_done && !vfault_trim
+
+  io.xcpt.valid         := (vpu.io.completed_valid && vpu.io.completed_illegal) || vfault_trap
+  io.xcpt.bits.uop      := resp_uop
+  io.xcpt.bits.cause    := Mux(vpu.io.completed_illegal, freechips.rocketchip.rocket.Causes.illegal_instruction.U, vfault_cur.cause)
+  io.xcpt.bits.badvaddr := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.addr)
+  io.xcpt_vstart        := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.idx)
+  io.xcpt_has_vstart    := !vpu.io.completed_illegal && vfault_trap
+  io.set_vl_ff.valid       := vfault_trim
+  io.set_vl_ff.bits.rob_idx := resp_uop.rob_idx
+  io.set_vl_ff.bits.vl      := vfault_cur.idx
+
+  // latch a new fault (and release the slot when its instruction completes)
+  when (vpu.io.completed_valid) {
+    for (i <- 0 until 2) { when (vfault_hit(i)) { vfault_v(i) := false.B } }
+  }
+  when (io.vGenIO.fault.valid) {
+    val slot = Mux(vfault_v(0), 1.U, 0.U)
+    assert(!(vfault_v(0) && vfault_v(1)), "OviWrapper: vector memory fault slots overflow")
+    vfault_v(slot)       := true.B
+    vfault(slot).sbId    := io.vGenIO.fault.bits.sbId.asUInt
+    vfault(slot).cause   := io.vGenIO.fault.bits.cause.asUInt
+    vfault(slot).addr    := io.vGenIO.fault.bits.badvaddr
+    vfault(slot).idx     := io.vGenIO.fault.bits.elemIdx
+  }
 
   io.debug_wb_vec_valid := vpu.io.debug_wb_vec_valid
   io.debug_wb_vec_wdata := vpu.io.debug_wb_vec_wdata
@@ -176,7 +235,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   io.req.ready := vpu_ready && vLSIQueue.io.enq.ready
 
   val req_uop = io.req.bits.uop
-  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq)) {
+  // an illegal load/store never reaches the VPU memory sync handshake, so it must not occupy vLSIQueue/sbIdQueue
+  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq) && !vpu.io.issue_illegal) {
     vLSIQueue.io.enq.valid := true.B
     vLSIQueue.io.enq.bits.req     := io.req.bits
     vLSIQueue.io.enq.bits.vconfig := io.vconfig
@@ -367,6 +427,21 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   fakeLoadReturnQueue.io.enq.valid := gen_active && gen_is_load && loadGen.io.load_packet.valid && loadGen.io.load_packet.bits.is_fake
   fakeLoadReturnQueue.io.enq.bits := seq_id
 
+  // Fake returns of load packets the LSU suppressed because of a memory fault (the faulting packet and all later
+  // packets of that instruction): returned as masked off so the VPU leaves those elements untouched.
+  // Lowest priority of the three return sources; none is ever dropped (queue sized for all in-flight dlq entries).
+  val lsuFakeRetQueue = Module(new Queue(UInt(34.W), 16))
+  lsuFakeRetQueue.io.deq.ready := false.B
+  lsuFakeRetQueue.io.enq.valid := io.vGenIO.fakeRet.valid
+  lsuFakeRetQueue.io.enq.bits  := Cat(
+    io.vGenIO.fakeRet.bits.sbId(4, 0),         // 33:29
+    io.vGenIO.fakeRet.bits.elemCount(6, 0),    // 28:22
+    io.vGenIO.fakeRet.bits.elemOffset(5, 0),   // 21:16
+    Cat(0.U(3.W), io.vGenIO.fakeRet.bits.elemID), // 15:5
+    io.vGenIO.fakeRet.bits.vRegID(4, 0)        // 4:0
+  )
+  assert(!(io.vGenIO.fakeRet.valid && !lsuFakeRetQueue.io.enq.ready), "OviWrapper: LSU fake return queue overflow")
+
   // Override the original OVI→LSU outputs with generator outputs
   when (gen_active && gen_is_load && loadGen.io.load_packet.valid) {
     // Load packet → LSU req interface
@@ -394,6 +469,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     io.vGenIO.reqHelp.bits.isMask := loadGen.io.load_packet.bits.mask_valid
     io.vGenIO.reqHelp.bits.Mask := loadGen.io.load_packet.bits.mask_data(31, 0)  // Truncate to 32 bits
     io.vGenIO.reqHelp.bits.isFake := loadGen.io.load_packet.bits.is_fake
+    io.vGenIO.reqHelp.bits.elemIdx  := loadGen.io.load_packet.bits.elem_idx
+    io.vGenIO.reqHelp.bits.elemAddr := loadGen.io.load_packet.bits.vaddr
   } .elsewhen (gen_active && !gen_is_load && storeGen.io.store_packet.valid) {
     // Store packet → LSU req interface  
     io.vGenIO.req.valid := storeGen.io.store_packet.valid
@@ -420,6 +497,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     io.vGenIO.reqHelp.bits.isMask := false.B     // Stores don't use mask interface the same way
     io.vGenIO.reqHelp.bits.Mask := 0.U           // Not applicable for stores  
     io.vGenIO.reqHelp.bits.isFake := storeGen.io.store_packet.bits.is_fake
+    io.vGenIO.reqHelp.bits.elemIdx  := storeGen.io.store_packet.bits.elem_idx
+    io.vGenIO.reqHelp.bits.elemAddr := 0.U // stores use the (unmodified) dsq address as the fault address
   } .otherwise {
     // When generators are not active, set LSU outputs to invalid
     io.vGenIO.req.valid := false.B
@@ -467,7 +546,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
 
   
 
-  MemLoadValid := LSUReturnLoadValid || fakeLoadReturnQueue.io.deq.valid
+  MemLoadValid := LSUReturnLoadValid || fakeLoadReturnQueue.io.deq.valid || lsuFakeRetQueue.io.deq.valid
   MemSeqId := Cat (seqSbId, seqElCount, seqElOff, seqElId, seqVreg) 
 
   when (LSUReturnLoadValid) {
@@ -490,6 +569,16 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
     MemReturnMaskValid := true.B 
     MemReturnMask := false.B 
     fakeLoadReturnQueue.io.deq.ready := true.B 
+  }.elsewhen (lsuFakeRetQueue.io.deq.valid) {
+    MemLoadData := 0.U
+    seqSbId := lsuFakeRetQueue.io.deq.bits (33, 29)
+    seqElCount := lsuFakeRetQueue.io.deq.bits (28, 22)
+    seqElOff := lsuFakeRetQueue.io.deq.bits (21, 16)
+    seqElId := lsuFakeRetQueue.io.deq.bits (15, 5)
+    seqVreg := lsuFakeRetQueue.io.deq.bits (4, 0)
+    MemReturnMaskValid := true.B
+    MemReturnMask := 0.U
+    lsuFakeRetQueue.io.deq.ready := true.B
   }
   
 
@@ -509,7 +598,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
     )
   )
   vpu.io.issue_vcsr := Cat(
-    0.U(1.W), // vill
+    io.vconfig.vtype.vill, // vill
     io.vconfig.vtype.vsew, // vsew
     io.vconfig.vtype.vlmul_mag, // vlmul
     io.fcsr_rm, // frm
@@ -530,6 +619,10 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
    vpu.io.load_data := MemLoadData
    vpu.io.load_mask_valid := MemReturnMaskValid
    vpu.io.load_mask := MemReturnMask
+   // vector load memory fault: the VPU must not merge elements >= k into the destination register
+   vpu.io.mem_fault_valid  := io.vGenIO.fault.valid && io.vGenIO.fault.bits.isLoad
+   vpu.io.mem_fault_sb_id  := io.vGenIO.fault.bits.sbId(4, 0)
+   vpu.io.mem_fault_elem   := io.vGenIO.fault.bits.elemIdx(13, 0)
   vpu.io.store_credit := vecDataBuffer.io.credit
   vpu.io.mask_idx_credit := maskIdxBuffer.io.credit
   
@@ -557,6 +650,7 @@ class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN"
     val completed_vxsat = Output(Bool())
     val completed_vstart = Output(UInt(14.W))
     val completed_illegal = Output(Bool())
+    val issue_illegal = Output(Bool()) // combinational: the instruction on issue_inst/issue_vcsr is illegal
     val store_valid = Output(Bool())
     val store_data = Output(UInt(512.W))
     val store_credit = Input(Bool())
@@ -571,6 +665,9 @@ class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN"
     val load_valid = Input (Bool())
     val load_mask = Input(UInt(64.W))
     val load_mask_valid = Input (Bool())
+    val mem_fault_valid = Input(Bool())
+    val mem_fault_sb_id = Input(UInt(5.W))
+    val mem_fault_elem = Input(UInt(14.W))
     val mask_idx_credit = Input(Bool())
     val mask_idx_item = Output (UInt(65.W))
     val mask_idx_valid = Output(Bool())
@@ -582,6 +679,7 @@ class tt_vpu_ovi (vLen: Int)(implicit p: Parameters) extends BlackBox(Map("VLEN"
   addResource("/vsrc/vpu/autogen_riscv_imabfv.v")
   addResource("/vsrc/vpu/autogen_defines.h")
   addResource("/vsrc/vpu/tt_id.sv")
+  addResource("/vsrc/vpu/tt_vec_illegal.sv")
   addResource("/vsrc/vpu/tt_ex.sv")
   addResource("/vsrc/vpu/tt_lq.sv")
   addResource("/vsrc/vpu/tt_vec.sv")

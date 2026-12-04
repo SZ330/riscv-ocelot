@@ -14,6 +14,7 @@ module tt_fifo #(parameter DEPTH = 4)
   input logic [39:0] issue_vcsr,
   input logic        issue_vcsr_lmulb2,
   input logic        issue_valid,
+  input logic        issue_illegal,   // issue_inst is an illegal vector instruction (no memop sync / load buffer)
 
   input logic [4:0]  dispatch_sb_id,
   input logic        dispatch_next_senior,
@@ -37,6 +38,7 @@ module tt_fifo #(parameter DEPTH = 4)
   output logic [63:0] read_issue_scalar_opnd,
   output logic [39:0] read_issue_vcsr,
   output logic        read_issue_vcsr_lmulb2,
+  output logic        read_issue_illegal,
   output tt_briscv_pkg::inst_state_e read_issue_state
 );
 
@@ -50,6 +52,7 @@ module tt_fifo #(parameter DEPTH = 4)
     logic        issue_vcsr_lmulb2;
     logic        pending_mem_sync;
     logic        ldb_allocated;
+    logic        illegal;
     tt_briscv_pkg::inst_state_e state;
   } fifo_entry;
 
@@ -81,6 +84,7 @@ module tt_fifo #(parameter DEPTH = 4)
         fifo[i].issue_vcsr_lmulb2 <= '0;
         fifo[i].pending_mem_sync  <= '0;
         fifo[i].ldb_allocated     <= '0;
+        fifo[i].illegal           <= '0;
         fifo[i].state             <= INVALID;
       end
     end
@@ -105,8 +109,9 @@ module tt_fifo #(parameter DEPTH = 4)
         fifo[wr_ptr[PTR_SIZE-1:0]].issue_scalar_opnd <= issue_scalar_opnd;
         fifo[wr_ptr[PTR_SIZE-1:0]].issue_vcsr        <= issue_vcsr;
         fifo[wr_ptr[PTR_SIZE-1:0]].issue_vcsr_lmulb2 <= issue_vcsr_lmulb2;
-        fifo[wr_ptr[PTR_SIZE-1:0]].pending_mem_sync  <= issue_inst[6:0] inside {7'h7, 7'h27};
+        fifo[wr_ptr[PTR_SIZE-1:0]].pending_mem_sync  <= (issue_inst[6:0] inside {7'h7, 7'h27}) && !issue_illegal;
         fifo[wr_ptr[PTR_SIZE-1:0]].ldb_allocated     <= 1'b0;
+        fifo[wr_ptr[PTR_SIZE-1:0]].illegal           <= issue_illegal;
         fifo[wr_ptr[PTR_SIZE-1:0]].state             <= ((issue_sb_id == dispatch_sb_id) && dispatch_next_senior) ? SENIOR :
                                                         ((issue_sb_id == dispatch_sb_id) &&        dispatch_kill) ? KILL   : DISPATCH;
       end
@@ -158,6 +163,7 @@ module tt_fifo #(parameter DEPTH = 4)
     read_issue_vcsr        =  fifo[rd_ptr[PTR_SIZE-1:0]].issue_vcsr;
     read_issue_vcsr_lmulb2 =  fifo[rd_ptr[PTR_SIZE-1:0]].issue_vcsr_lmulb2;
     read_issue_state       =  fifo[rd_ptr[PTR_SIZE-1:0]].state;
+    read_issue_illegal     =  fifo[rd_ptr[PTR_SIZE-1:0]].illegal;
 
     // // We don't speculatively issue vector instructions to Ocelot
     // // as it does not support flushing.
@@ -192,6 +198,7 @@ module tt_fifo #(parameter DEPTH = 4)
 
   // allocate Load Data Buffer entry(s) for load
   assign ldb_alloc_valid = (ls_candidate.state != INVALID) &&
+                           !ls_candidate.illegal &&
                            (ls_candidate.issue_inst[6:0] == 7'h7) &&
                            !ls_candidate.ldb_allocated;
 
