@@ -799,10 +799,10 @@ module tt_vec_iadd #(parameter
    assign vsextby2_1a        = (funct7_1a[6:1] == 6'b01_0010) & (funct3_1a[2:0] == `OPMVV) & (i_vex_instrn_1a[19:15] == 5'b00111);
    assign vsextby4_1a        = (funct7_1a[6:1] == 6'b01_0010) & (funct3_1a[2:0] == `OPMVV) & (i_vex_instrn_1a[19:15] == 5'b00101);
    assign vsextby8_1a        = (funct7_1a[6:1] == 6'b01_0010) & (funct3_1a[2:0] == `OPMVV) & (i_vex_instrn_1a[19:15] == 5'b00011);
-   assign vext_1a            = vzextby2_1a | vzextby4_1a | vsextby2_1a | vsextby4_1a;
+   assign vext_1a            = vzextby2_1a | vzextby4_1a | vzextby8_1a | vsextby2_1a | vsextby4_1a | vsextby8_1a;
    assign vextby2_1a         = vzextby2_1a | vsextby2_1a;
    assign vextby4_1a         = vzextby4_1a | vsextby4_1a;
-   assign vsext_1a           = vsextby2_1a | vsextby4_1a;
+   assign vsext_1a           = vsextby2_1a | vsextby4_1a | vsextby8_1a;
    assign vcompress_1a       = (funct7_1a[6:1] == 6'b01_0111) & (funct3_1a[2:0] == `OPMVV);
    //for slide1up shift amt is marked as 0, so we don't use old from Vd.
    assign o_slide_shft_amt_1a[XLEN-1:0] =  slide_shft_amt_1a;

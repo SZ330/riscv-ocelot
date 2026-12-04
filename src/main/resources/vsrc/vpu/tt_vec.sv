@@ -413,7 +413,9 @@ module tt_vec #(
                                                                                                                  i_fprf_vex_p0            )
                                                                 : i_rf_vex_p0;
 
-   assign itov_src_0a        [XLEN-1:0] = sel_imm_0a ? {{XLEN-5{reg_p0[4]}},reg_p0[4:0]} : xorf_mv_data_0a;//i_rf_vex_p0;
+      //shift-by-immediate (vsll/vsrl/vsra/vssrl/vssra/vnsrl/vnsra/vnclipu/vnclip .vi/.wi) take a zero-extended uimm5, everything else a sign-extended simm5.
+   wire shift_uimm_0a = (funct3_0a[2:0] == `OPIVI) & (funct7_0a[6:1] inside {6'b10_0101,6'b10_1000,6'b10_1001,6'b10_1010,6'b10_1011,6'b10_1100,6'b10_1101,6'b10_1110,6'b10_1111});
+   assign itov_src_0a        [XLEN-1:0] = sel_imm_0a ? (shift_uimm_0a ? {{XLEN-5{1'b0}},reg_p0[4:0]} : {{XLEN-5{reg_p0[4]}},reg_p0[4:0]}) : xorf_mv_data_0a;//i_rf_vex_p0;
    assign usgn_itov_src_0a   [XLEN-1:0] = sel_imm_0a ? {{XLEN-5{     1'b0}},reg_p0[4:0]} : xorf_mv_data_0a;//i_rf_vex_p0;
    assign scalar_imm_slide_0a[XLEN-1:0] = vgatherall_0a ? inc_addrp1_0a[XLEN-1:0] : usgn_itov_src_0a[XLEN-1:0];
    logic mem_pipe_rtr_1a; assign mem_pipe_rtr_1a =  1'b1;  //MM Nov 5 2021: Remove implicit wire.
@@ -560,7 +562,7 @@ module tt_vec #(
                                           lmul_1a == 3'b111 ? {'0, {VLEN/16{1'b1}}} : // 1/2
                                                                    {VLEN/8 {1'b1}}   )
                                        & (vm0_muxed_1a  | {VLEN/8{mask_only_instrn_1a & wrmask_1a}})
-                                       & ({VLEN/8{1'b1}} >> ({|i_csr.v_vsew[1:0],3'b000} + {1'b0,i_csr.v_vsew[1],2'b00})) //shift by 8 (01 or 10) + shift by 4 for (10)
+                                       & ({VLEN/8{1'b1}} >> ({|vsew_1a[1:0],3'b000} + {1'b0,vsew_1a[1],2'b00})) //shift by 8 (01 or 10) + shift by 4 for (10)
                                        & vl_muxed_1a;
  
    always_comb
@@ -576,7 +578,7 @@ module tt_vec #(
    always_comb begin
       for(int i=0; i<VLEN/8; i++) begin
          dstwr_bitmask_2a[i*8+:8] = {8 {dstwr_bytemask_2a[i]}};
-         dstwr_bitmask_1a[i*8+:8] = {8{scalar_dest_1a && i<4}}  | (mask_only_instrn_1a ? mask_only_bitmask_1a[i*8+:8] : {8 {dstwr_bytemask_1a[i]}});  //scalar destination should ignore mask bits.
+         dstwr_bitmask_1a[i*8+:8] = {8{scalar_dest_1a && i<XLEN/8}}  | (mask_only_instrn_1a ? mask_only_bitmask_1a[i*8+:8] : {8 {dstwr_bytemask_1a[i]}});  //scalar destination should ignore mask bits.
       end
    end
 
@@ -879,10 +881,11 @@ module tt_vec #(
       endcase
       
    assign sized_iterate_addrp1_0a[4:0] = inc_addrp1_0a[63:0] >> ($clog2(VLEN/8) - i_csr.v_vsew[1:0]); //spyglass disable STARC05-2.10.3.2b_sa  //SEW based shift to check whether the offset is greater than the range of the max address for that group
-   logic sgn_extby4_0a; assign sgn_extby4_0a = (funct7_0a[6:1] == 6'b01_0010) & (funct3_0a[2:0] == `OPMVV) & ((i_id_ex_instrn[19:15] == 5'b00100) | (i_id_ex_instrn[19:15] == 5'b00101)); //MM Nov 5 2021: Remove implicit wire.
+   logic sgn_extby4_0a; assign sgn_extby4_0a = (funct7_0a[6:1] == 6'b01_0010) & (funct3_0a[2:0] == `OPMVV) & ((i_id_ex_instrn[19:15] == 5'b00100) | (i_id_ex_instrn[19:15] == 5'b00101));
+   logic sgn_extby8_0a; assign sgn_extby8_0a = (funct7_0a[6:1] == 6'b01_0010) & (funct3_0a[2:0] == `OPMVV) & ((i_id_ex_instrn[19:15] == 5'b00010) | (i_id_ex_instrn[19:15] == 5'b00011)); //MM Nov 5 2021: Remove implicit wire.
    logic sgn_extby2_0a; assign sgn_extby2_0a = (funct7_0a[6:1] == 6'b01_0010) & (funct3_0a[2:0] == `OPMVV) & ((i_id_ex_instrn[19:15] == 5'b00110) | (i_id_ex_instrn[19:15] == 5'b00111)); //MM Nov 5 2021: Remove implicit wire.
    assign o_iterate_addrp0[4:0]        = (~i_id_replay ? reg_p0[4:0] : base_addrp0[4:0]) | {2'd0,emul_cnt_foraddr_0a[2:0] & ~{3{compress_0a}} & {3{(i_id_type[4:0] == `BRISCV_INSTR_TYPE_Vvv)}}} ;
-   assign o_iterate_addrp1[4:0]        = (~i_id_replay ? reg_p1[4:0] : base_addrp1[4:0]) | ((iterate_0a & two_cycle_iterate_0a & ~reductop_0a) ? sized_iterate_addrp1_0a[4:0] : {2'b00,lmul_cnt_foraddr_0a[2:0]} >> {sgn_extby4_0a,sgn_extby2_0a});
+   assign o_iterate_addrp1[4:0]        = (~i_id_replay ? reg_p1[4:0] : base_addrp1[4:0]) | ((iterate_0a & two_cycle_iterate_0a & ~reductop_0a) ? sized_iterate_addrp1_0a[4:0] : {2'b00,lmul_cnt_foraddr_0a[2:0]} >> {sgn_extby4_0a | sgn_extby8_0a,sgn_extby2_0a | sgn_extby8_0a});
                                                                                             
     //Its fine to use 1a for compress_rts_1a, as it takes a min of 4 cycles(for 32bit) to write to destination; Also I'm updating the remaining bytes or the ungathered bytes in the last cycle of the lmul iteration
    assign o_iterate_addrp2[4:0]        = (~i_id_replay ? i_id_vec_autogen.rf_addrp2[4:0] : base_addrp2[4:0]) + (compress_0a ? {2'd0,compress_cnt_foraddr_0a[2:0]} : {2'd0,lmul_cnt_foraddr_0a[2:0] & {3{~o_ignore_dstincr}}});
