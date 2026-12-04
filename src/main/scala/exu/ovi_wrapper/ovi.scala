@@ -43,6 +43,10 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     val debug_wb_vec_wdata = Output(UInt((vLen * 8).W))
     val debug_wb_vec_wmask = Output(UInt(8.W))
 
+    // vxsat accumulated over all committed iterations of an instruction, reported with its OVI completion.
+    // bits = ROB index of the completing uop; the core applies it to the CSR only at ROB commit.
+    val set_vxsat = Output(Valid(UInt(robAddrSz.W)))
+
     val core = new Bundle {
       val rob_pnr_idx  = Input(UInt(robAddrSz.W))
       val rob_head_idx = Input(UInt(robAddrSz.W))
@@ -86,6 +90,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   io.resp.bits.fflags.valid := vpu.io.completed_valid && vpu.io.completed_fflags.orR
   io.resp.bits.fflags.bits.uop.rob_idx := io.resp.bits.uop.rob_idx
   io.resp.bits.fflags.bits.flags := vpu.io.completed_fflags
+  io.set_vxsat.valid := vpu.io.completed_valid && vpu.io.completed_vxsat
+  io.set_vxsat.bits  := resp_uop.rob_idx
 
   io.debug_wb_vec_valid := vpu.io.debug_wb_vec_valid
   io.debug_wb_vec_wdata := vpu.io.debug_wb_vec_wdata

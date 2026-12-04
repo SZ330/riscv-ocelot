@@ -220,6 +220,7 @@ module tt_vpu_ovi #(
   logic [7:0] sb_debug_commit_mask;  
   logic [4:0] ocelot_instrn_commit_fflags;
   logic       ocelot_sat_csr;
+  logic       ocelot_instrn_commit_vxsat;
   logic       ocelot_instrn_commit_valid;
 
   logic       vecldst_autogen_store;
@@ -258,6 +259,7 @@ module tt_vpu_ovi #(
   logic [4:0]   sb_completed_sb_id;
   logic [63:0]  sb_completed_dest_reg;
   logic [4:0]   sb_completed_fflags;
+  logic         sb_completed_vxsat;
   logic [4:0]   v_reg;
   logic [10:0]  el_id;
   logic [5:0]   el_off;
@@ -832,6 +834,23 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
   assign ocelot_instrn_commit_fflags            = ({ 5{vec_nonstore_commit}}       & mem_vrf_wrexc_nxt [ 4:0]);
   assign ocelot_instrn_commit_mask              =                                    mem_vrf_wrmask_nxt;
 
+  // vxsat: per-lq-entry saturation flag.  Set by the (element-qualified) tt_vec sat pulse at EX 2a for the
+  // iteration's lqid; cleared on lq allocation; consumed only on a committing (SENIOR) lq read, so entries that
+  // are poison-read (KILL: branch mispredict / exception) never contribute.  The same-cycle bypass covers an lq
+  // read that coincides with the pulse (1c-write ops: data lands one cycle before the 2a sat flag).
+  logic [LQ_DEPTH-1:0] lq_vxsat;
+  logic                lq_vxsat_rd;
+  always_ff @(posedge clk) begin
+    if (!reset_n) begin
+      lq_vxsat <= '0;
+    end else begin
+      if (id_mem_lqalloc) lq_vxsat[mem_id_lqnxtid] <= 1'b0;
+      if (ocelot_sat_csr) lq_vxsat[vex_mem_lqid_2c] <= 1'b1;   // after alloc-clear: set wins
+    end
+  end
+  assign lq_vxsat_rd = lq_vxsat[lq_rdid] | (ocelot_sat_csr && (vex_mem_lqid_2c == lq_rdid));
+  assign ocelot_instrn_commit_vxsat = vec_nonstore_commit & lq_vxsat_rd;
+
   always_ff @(posedge clk) begin
     if (!reset_n) begin
         lq_last          <= '0;
@@ -911,6 +930,7 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     .i_rd_valid(lq_rden),
     .i_rd_lqid(lq_rdid),
     .i_fflags(ocelot_instrn_commit_fflags),
+    .i_vxsat(ocelot_instrn_commit_vxsat),
     .i_lqnxtid(mem_id_lqnxtid),
     .i_data_size(data_size),
     .i_index_size(index_size),
@@ -958,6 +978,7 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
     .o_completed_sb_id(sb_completed_sb_id),
     .o_completed_dest_reg(sb_completed_dest_reg),
     .o_completed_fflags(sb_completed_fflags),
+    .o_completed_vxsat(sb_completed_vxsat),
     .i_debug_commit_data(ocelot_instrn_commit_data),
     .i_debug_commit_mask(ocelot_instrn_commit_mask),
     .o_debug_commit_data(sb_debug_commit_data),
@@ -1212,7 +1233,7 @@ assign mem_fp_rf_wrdata[63:0] = lq_rddata[63:0];
       completed_sb_id <= sb_completed_sb_id;
       completed_fflags <= sb_completed_fflags;
       completed_dest_reg <= sb_completed_dest_reg;
-      completed_vxsat <= 0;
+      completed_vxsat <= sb_completed_vxsat;
       completed_vstart <= 0;
       completed_illegal <= 0;
     end

@@ -24,6 +24,8 @@ module tt_vec_imul #(parameter
 		    input [VLEN/8-1:0] 	      i_avgbitdm1_1a,
 		    input [VLEN/16-1:0]       i_sat_vnclip_pos_1a,
 		    input [VLEN/16-1:0]       i_sat_vnclip_neg_1a, 
+		    input [VLEN/16-1:0]       i_vnclip_pos_edge_1a,
+		    input [VLEN/16-1:0]       i_vnclip_neg_edge_1a,
 		    input 		      i_vnclipu_1a,
 		    input 		      i_vnclip_1a,
 		   
@@ -38,6 +40,7 @@ module tt_vec_imul #(parameter
 		    output logic [VLEN-1:0]      o_data_2a,
 		    output logic 	      o_data_vld_2a,
 		    output logic 	      o_sat_csr_2a,
+		    output logic [VLEN/8-1:0] o_sat_elem_2a, // bit e = destination element e saturated (vsmul, vnclip), unmasked
 		    
 		    //to shared mul.
 		    output logic [VLEN/8-1:0][63:0] o_sized_src2_0a,
@@ -121,7 +124,7 @@ module tt_vec_imul #(parameter
    logic [VLEN-1:0] 		   sum_sized_2a,sat_vsmul_data_2a;
    logic [VLEN-1:0] 		   src2_wde_0a,src1_wde_0a;
    logic [VLEN-1:0] 		   mul_or_add_rnd_datin_1a;
-   logic [VLEN/8-1:0] 		   killrnd_avoid_ovfl_2a;		   
+   logic [VLEN/16-1:0] 		   vnclip_pos_edge_2a,vnclip_neg_edge_2a,sized_sat_vnclip_neg_2a;
    logic [VLEN/8-1:0] 		   sgnbits_both_set_1a;		   
    logic [VLEN/8-1:0] 		   sized_sat_vsmul_pos_2a; 		   
    logic 			   sat_vnclip_csr_2a,sat_mul_csr_2a;
@@ -158,10 +161,10 @@ module tt_vec_imul #(parameter
 
    always_comb
      case(vsew_2a[1:0])
-       2'b00: for(int i=0; i<VLEN/16;  i++) sat_vnclip_data_2a[i*8 +: 8] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{ 7{1'b1}}} : (sat_vnclip_neg_2a[i] ?  {1'b1,{ 7{1'b0}}} :  sum_rndacc_2a[i*8 +:8 ]);
-       2'b01: for(int i=0; i<VLEN/32;  i++) sat_vnclip_data_2a[i*16+:16] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{15{1'b1}}} : (sat_vnclip_neg_2a[i] ?  {1'b1,{15{1'b0}}} :  sum_rndacc_2a[i*16+:16]);
-       2'b10: for(int i=0; i<VLEN/64;  i++) sat_vnclip_data_2a[i*32+:32] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{31{1'b1}}} : (sat_vnclip_neg_2a[i] ?  {1'b1,{31{1'b0}}} :  sum_rndacc_2a[i*32+:32]);
-       2'b11: for(int i=0; i<VLEN/128; i++) sat_vnclip_data_2a[i*64+:64] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{63{1'b1}}} : (sat_vnclip_neg_2a[i] ?  {1'b1,{63{1'b0}}} :  sum_rndacc_2a[i*64+:64]);
+       2'b00: for(int i=0; i<VLEN/16;  i++) sat_vnclip_data_2a[i*8 +: 8] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{ 7{1'b1}}} : (sized_sat_vnclip_neg_2a[i] ?  {1'b1,{ 7{1'b0}}} :  sum_rndacc_2a[i*8 +:8 ]);
+       2'b01: for(int i=0; i<VLEN/32;  i++) sat_vnclip_data_2a[i*16+:16] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{15{1'b1}}} : (sized_sat_vnclip_neg_2a[i] ?  {1'b1,{15{1'b0}}} :  sum_rndacc_2a[i*16+:16]);
+       2'b10: for(int i=0; i<VLEN/64;  i++) sat_vnclip_data_2a[i*32+:32] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{31{1'b1}}} : (sized_sat_vnclip_neg_2a[i] ?  {1'b1,{31{1'b0}}} :  sum_rndacc_2a[i*32+:32]);
+       2'b11: for(int i=0; i<VLEN/128; i++) sat_vnclip_data_2a[i*64+:64] = sized_sat_vnclip_pos_2a[i] ? {vnclipu_2a,{63{1'b1}}} : (sized_sat_vnclip_neg_2a[i] ?  {1'b1,{63{1'b0}}} :  sum_rndacc_2a[i*64+:64]);
      endcase
 
    always_comb
@@ -180,21 +183,35 @@ module tt_vec_imul #(parameter
     always_comb
      for(int i=0;i<VLEN/8;i++) begin 
 	case(vsew_2a[1:0] + wdeop_2a)
-	  2'b00: c_in_2a[i] =                 rnden_2a & rnd_2a[i]   & ~killrnd_avoid_ovfl_2a[i]    | cmpmul_2a;
-	  2'b01: c_in_2a[i] = (i[0]   == 0) ? rnden_2a & rnd_2a[i/2] & ~killrnd_avoid_ovfl_2a[i/2]  | cmpmul_2a : cout_2a[i-1];
-	  2'b10: c_in_2a[i] = (i[1:0] == 0) ? rnden_2a & rnd_2a[i/4] & ~killrnd_avoid_ovfl_2a[i/4]  | cmpmul_2a : cout_2a[i-1];
-	  2'b11: c_in_2a[i] = (i[2:0] == 0) ? rnden_2a & rnd_2a[i/8] & ~killrnd_avoid_ovfl_2a[i/8]  | cmpmul_2a : cout_2a[i-1];
+	  2'b00: c_in_2a[i] =                 rnden_2a & rnd_2a[i]      | cmpmul_2a;
+	  2'b01: c_in_2a[i] = (i[0]   == 0) ? rnden_2a & rnd_2a[i/2]  | cmpmul_2a : cout_2a[i-1];
+	  2'b10: c_in_2a[i] = (i[1:0] == 0) ? rnden_2a & rnd_2a[i/4]  | cmpmul_2a : cout_2a[i-1];
+	  2'b11: c_in_2a[i] = (i[2:0] == 0) ? rnden_2a & rnd_2a[i/8]  | cmpmul_2a : cout_2a[i-1];
 	endcase 
      end
-   //Note: for signed vnclip a saturation via cout can not occur, because the number is sign extended and a cout=1 represents a 0. Cout saturation only applied to unsigned clip
+   //Rounding (rnd_2a) is applied BEFORE the saturation check:
+   //  unsigned: the rounding increment carries out of the SEW-bit result            -> cout saturates to max
+   //  signed  : unrounded +max-1 plus an increment would flip to -min               -> saturate to +max
+   //            unrounded -min-1 plus an increment lands exactly on -min (in range) -> no saturation
+   //Pre-rounding saturation (sat_vnclip_pos/neg) always stays saturated (the increment can not bring it back).
    always_comb begin
       sized_sat_vnclip_pos_2a ='0;
-      case(vsew_2a) 
-	2'b00:  for(int i=0; i<VLEN/16;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i];
-	2'b01:  for(int i=0; i<VLEN/32;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*2+1];
-	2'b10:  for(int i=0; i<VLEN/64;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*4+3];
-	2'b11:  for(int i=0; i<VLEN/128; i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*8+7];
-      endcase 
+      sized_sat_vnclip_neg_2a ='0;
+      case(vsew_2a)
+	2'b00:  for(int i=0; i<VLEN/16;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i]     | vnclip_2a & vnclip_pos_edge_2a[i] & rnden_2a & rnd_2a[i];
+	2'b01:  for(int i=0; i<VLEN/32;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*2+1] | vnclip_2a & vnclip_pos_edge_2a[i] & rnden_2a & rnd_2a[i];
+	2'b10:  for(int i=0; i<VLEN/64;  i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*4+3] | vnclip_2a & vnclip_pos_edge_2a[i] & rnden_2a & rnd_2a[i];
+	2'b11:  for(int i=0; i<VLEN/128; i++) sized_sat_vnclip_pos_2a[i] = sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*8+7] | vnclip_2a & vnclip_pos_edge_2a[i] & rnden_2a & rnd_2a[i];
+      endcase
+      for(int i=0; i<VLEN/16; i++) sized_sat_vnclip_neg_2a[i] = sat_vnclip_neg_2a[i] & ~(vnclip_neg_edge_2a[i] & rnden_2a & rnd_2a[i]);
+   end
+
+   always_comb begin
+      o_sat_elem_2a = '0;
+      if(mulen_2a & rnden_2a)
+        for(int e=0; e<VLEN/8; e++)  o_sat_elem_2a[e]                      = sized_sat_vsmul_pos_2a[e] & (e < (VLEN/8 >> vsew_2a));
+      if(vnclip_2a | vnclipu_2a)
+        for(int e=0; e<VLEN/16; e++) o_sat_elem_2a[e]                      = (sized_sat_vnclip_pos_2a[e] | sized_sat_vnclip_neg_2a[e]) & (e < (VLEN/16 >> vsew_2a));
    end
 
    assign o_sat_csr_2a =   sat_vnclip_csr_2a  & (vnclip_2a | vnclipu_2a)
@@ -204,10 +221,10 @@ module tt_vec_imul #(parameter
    always_comb begin
       sat_vnclip_csr_2a = '0;
       case(vsew_2a) 
-	2'b00:  for(int i=0; i<VLEN/16;  i++) sat_vnclip_csr_2a |= sat_vnclip_neg_2a[i] | sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i]    ;
-	2'b01:  for(int i=0; i<VLEN/32;  i++) sat_vnclip_csr_2a |= sat_vnclip_neg_2a[i] | sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*2+1];
-	2'b10:  for(int i=0; i<VLEN/64;  i++) sat_vnclip_csr_2a |= sat_vnclip_neg_2a[i] | sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*4+3];
-	2'b11:  for(int i=0; i<VLEN/128; i++) sat_vnclip_csr_2a |= sat_vnclip_neg_2a[i] | sat_vnclip_pos_2a[i]  | vnclipu_2a & cout_2a[i*8+7];
+	2'b00:  for(int i=0; i<VLEN/16;  i++) sat_vnclip_csr_2a |= sized_sat_vnclip_neg_2a[i] | sized_sat_vnclip_pos_2a[i];
+	2'b01:  for(int i=0; i<VLEN/32;  i++) sat_vnclip_csr_2a |= sized_sat_vnclip_neg_2a[i] | sized_sat_vnclip_pos_2a[i];
+	2'b10:  for(int i=0; i<VLEN/64;  i++) sat_vnclip_csr_2a |= sized_sat_vnclip_neg_2a[i] | sized_sat_vnclip_pos_2a[i];
+	2'b11:  for(int i=0; i<VLEN/128; i++) sat_vnclip_csr_2a |= sized_sat_vnclip_neg_2a[i] | sized_sat_vnclip_pos_2a[i];
       endcase 
    end
 
@@ -282,20 +299,6 @@ module tt_vec_imul #(parameter
        default: mul_or_add_rnd_datin_1a = 'x;
      endcase
    
-   //kill rnd ovfl to prevent 7f -> 80 or ff->00.
-   //This check is not required for mulitplier, as there will never be a case that rounding flips sign bit.
-   //The avg add will also never see a flip, as when two max +ve numbers are added(both odds) the sum is even and the shifted out bit is a 0.
-   always_ff @(posedge i_clk)
-     if(sel_idata_1a) begin
-	killrnd_avoid_ovfl_2a <= '0;
-	case(vsew_1a[1:0]) 
-	  2'b00: for(int i=0; i<VLEN/8; i++) killrnd_avoid_ovfl_2a[i]  <=  i_vnclipu_1a & (&mul_or_add_rnd_datin_1a[i*8 +: 8]) | i_vnclip_1a & (&{~mul_or_add_rnd_datin_1a[i*8+7]  ,mul_or_add_rnd_datin_1a[i*8 +: 7]});
-	  2'b01: for(int i=0; i<VLEN/16;i++) killrnd_avoid_ovfl_2a[i]  <=  i_vnclipu_1a & (&mul_or_add_rnd_datin_1a[i*16+:16]) | i_vnclip_1a & (&{~mul_or_add_rnd_datin_1a[i*16+15],mul_or_add_rnd_datin_1a[i*16+:15]});
-	  2'b10: for(int i=0; i<VLEN/32;i++) killrnd_avoid_ovfl_2a[i]  <=  i_vnclipu_1a & (&mul_or_add_rnd_datin_1a[i*32+:32]) | i_vnclip_1a & (&{~mul_or_add_rnd_datin_1a[i*32+31],mul_or_add_rnd_datin_1a[i*32+:31]});
-	  2'b11: for(int i=0; i<VLEN/64;i++) killrnd_avoid_ovfl_2a[i]  <=  i_vnclipu_1a & (&mul_or_add_rnd_datin_1a[i*64+:64]) | i_vnclip_1a & (&{~mul_or_add_rnd_datin_1a[i*64+63],mul_or_add_rnd_datin_1a[i*64+:63]});
-	endcase
-     end
-
    //detect max -ve numbers resulting is a +ve number.
    always_ff @(posedge i_clk)
      if(mulen_1a & rnden_1a)
@@ -373,6 +376,8 @@ module tt_vec_imul #(parameter
      if(i_vnclipu_1a | i_vnclip_1a) begin
        sat_vnclip_pos_2a                                <= i_sat_vnclip_pos_1a;
        sat_vnclip_neg_2a                                <= i_sat_vnclip_neg_1a;
+       vnclip_pos_edge_2a                               <= i_vnclip_pos_edge_1a;
+       vnclip_neg_edge_2a                               <= i_vnclip_neg_edge_1a;
      end
    
    always_ff @(posedge i_clk)

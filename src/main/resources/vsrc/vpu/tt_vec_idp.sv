@@ -68,6 +68,7 @@ module tt_vec_idp #(parameter
 	 	  output logic 		    o_v_tox_mv_1a, 
 		  output logic 		    o_data_vld_2a,
 		  output logic 		    o_sat_csr_2a,
+		  output logic [VLEN/8-1:0] o_sat_elem_2a,
 		  output logic [VLEN-1:0] 	    o_data_2a,
 		  output logic 		    o_data_vld_1a,
 		  output logic [VLEN-1:0] 	    o_data_1a,
@@ -88,7 +89,11 @@ module tt_vec_idp #(parameter
    logic [VLEN/8-1:0]		avgbitdm1_1a;		// From add of tt_vec_iadd.v
    logic [VLEN/16-1:0]		sat_vnclip_neg_1a;	// From add of tt_vec_iadd.v
    logic [VLEN/16-1:0]		sat_vnclip_pos_1a;	// From add of tt_vec_iadd.v
+   logic [VLEN/16-1:0]		vnclip_pos_edge_1a;
+   logic [VLEN/16-1:0]		vnclip_neg_edge_1a;
    logic                        satval_2a;
+   logic [VLEN/8-1:0]           sat_elem_add_2a,sat_elem_mul_2a;
+   assign o_sat_elem_2a = sat_elem_add_2a | sat_elem_mul_2a;
    logic		vnclip_1a;		// From add of tt_vec_iadd.v
    logic		vnclipu_1a;		// From add of tt_vec_iadd.v
    // End of automatics
@@ -127,6 +132,8 @@ module tt_vec_idp #(parameter
 		   .o_slide_shft_amt_1a	(o_slide_shft_amt_1a[63:0]),
 		   .o_sat_vnclip_pos_1a	(sat_vnclip_pos_1a), // Templated
 		   .o_sat_vnclip_neg_1a	(sat_vnclip_neg_1a), // Templated
+		   .o_vnclip_pos_edge_1a(vnclip_pos_edge_1a),
+		   .o_vnclip_neg_edge_1a(vnclip_neg_edge_1a),
 		   .o_vnclipu_1a	(vnclipu_1a),		 // Templated
 		   .o_vnclip_1a		(vnclip_1a),		 // Templated
 		   .o_avg_1a		(avg_1a),		 // Templated
@@ -140,6 +147,7 @@ module tt_vec_idp #(parameter
 		   .o_data_vld_1a	(o_data_vld_1a),
 		   .o_data_1a		(o_data_1a[VLEN-1:0]),
                    .o_satval_2a         (satval_2a),             // Templated
+                   .o_sat_elem_2a       (sat_elem_add_2a),
 		   // Inputs
 		   .i_reset_n		(i_reset_n),
 		   .i_vex_en_0a		(i_vex_en_0a),
@@ -208,6 +216,7 @@ module tt_vec_idp #(parameter
 		   .o_data_2a		(o_data_2a[VLEN-1:0]),
 		   .o_data_vld_2a	(o_data_vld_2a),
 		   .o_sat_csr_2a	(sat_csr_2a),
+		   .o_sat_elem_2a	(sat_elem_mul_2a),
 		   .o_sized_src2_0a	(o_sized_src2_0a/*[15:0][31:0]*/),
 		   .o_sized_src1_0a	(o_sized_src1_0a/*[15:0][31:0]*/),
 		   // Inputs
@@ -231,6 +240,8 @@ module tt_vec_idp #(parameter
 		   .i_avgbitdm1_1a	(avgbitdm1_1a),	 // Templated
 		   .i_sat_vnclip_pos_1a	(sat_vnclip_pos_1a), // Templated
 		   .i_sat_vnclip_neg_1a	(sat_vnclip_neg_1a), // Templated
+		   .i_vnclip_pos_edge_1a(vnclip_pos_edge_1a),
+		   .i_vnclip_neg_edge_1a(vnclip_neg_edge_1a),
 		   .i_vnclipu_1a	(vnclipu_1a),		 // Templated
 		   .i_vnclip_1a		(vnclip_1a),		 // Templated
 		   .i_nrwop_0a		(i_nrwop_0a),

@@ -177,7 +177,7 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val debug_wb_vec_wdata = Output(UInt((vLen * 8).W))
   val debug_wb_vec_wmask = Output(UInt(8.W))
 
-  val set_vxsat = Output(Bool())
+  val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -269,5 +269,5 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
 
   ////////////////////////////////////////////////////////////////
 
-  io.core.set_vxsat := DontCare
+  io.core.set_vxsat := ovi_wrapper.io.set_vxsat
 }

@@ -1117,7 +1117,21 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   if (usingVector) {
     // CSR updates
     csr.io.vector.get.set_vs_dirty := DontCare
-    csr.io.vector.get.set_vxsat := exe_units.vec_exe_unit.io.ovi.set_vxsat
+    // vxsat: the VPU reports saturation at OVI completion (only SENIOR / non-killed instructions complete with
+    // data), but architectural vxsat must only change at ROB commit (like fflags). Track it per ROB entry and
+    // apply it when the vector uop commits.
+    val vxsat_pending = RegInit(VecInit(Seq.fill(numRobEntries)(false.B)))
+    val vxsat_set = exe_units.vec_exe_unit.io.ovi.set_vxsat
+    val vxsat_commit = Wire(Vec(coreWidth, Bool()))
+    for (w <- 0 until coreWidth) {
+      val com_idx = rob.io.commit.uops(w).rob_idx
+      vxsat_commit(w) := rob.io.commit.valids(w) && vxsat_pending(com_idx)
+      when (rob.io.commit.valids(w)) { vxsat_pending(com_idx) := false.B }
+      // a newly dispatched uop must not inherit a stale bit from a flushed predecessor
+      when (dis_fire(w)) { vxsat_pending(dis_uops(w).rob_idx) := false.B }
+    }
+    when (vxsat_set.valid) { vxsat_pending(vxsat_set.bits) := true.B } // last: set wins
+    csr.io.vector.get.set_vxsat := vxsat_commit.reduce(_||_)
     // config updates
     csr.io.vector.get.set_vtype := exe_units.vec_exe_unit.io.ovi.set_vtype
     csr.io.vector.get.set_vl := exe_units.vec_exe_unit.io.ovi.set_vl

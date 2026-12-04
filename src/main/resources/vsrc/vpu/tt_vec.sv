@@ -75,6 +75,7 @@ module tt_vec #(
    /*AUTOWIRE*/
    // Beginning of automatic wires (for undeclared instantiated-module outputs)
    logic                sat_csr_2a;             // From idp of tt_vec_idp.v
+   logic [VLEN/8-1:0]   sat_elem_2a;            // From idp of tt_vec_idp.v: bit e = dest element e (of this iteration) saturated, unqualified
    logic [XLEN-1:0]         slide_shft_amt_1a;      // From idp of tt_vec_idp.v
    // End of automatics
    logic                slide_dwn_1a,slide_dwn_2a,slide1_up_1a,slide1_up_2a;
@@ -184,7 +185,21 @@ module tt_vec #(
    logic                vmvgrp_0a;
    logic [2:0]          vmvgrp_evl_0a;  
 
-   assign o_sat_csr = sat_csr_2a &  vex_en_2a;
+   // vxsat qualification (VXRM_SPEC 3.1): only elements that are active (vstart <= i < vl, v0[i]=1 when vm=0)
+   // and actually saturate may set vxsat.  dstwr_bytemask_2a already folds vm/v0, vl and vstart (and the
+   // narrowing-half / LMUL iteration selection) per destination byte, so the write-enable of the lowest byte
+   // of destination element e is the element-active bit.
+   logic sat_active_2a;
+   always_comb begin
+      sat_active_2a = 1'b0;
+      case(vsew_2a[1:0])
+        2'b00:   for(int e=0; e<VLEN/8;  e++) sat_active_2a |= sat_elem_2a[e] & dstwr_bytemask_2a[e];
+        2'b01:   for(int e=0; e<VLEN/16; e++) sat_active_2a |= sat_elem_2a[e] & dstwr_bytemask_2a[e*2];
+        2'b10:   for(int e=0; e<VLEN/32; e++) sat_active_2a |= sat_elem_2a[e] & dstwr_bytemask_2a[e*4];
+        default: for(int e=0; e<VLEN/64; e++) sat_active_2a |= sat_elem_2a[e] & dstwr_bytemask_2a[e*8];
+      endcase
+   end
+   assign o_sat_csr = sat_active_2a & vex_en_2a;
    
    always_comb begin
       if(nrwop_2a)
@@ -1096,6 +1111,7 @@ module tt_vec #(
     // Outputs
     .o_v_tox_mv_1a        (v_tox_mv_1a),           // Templated
     .o_sat_csr_2a         (sat_csr_2a),            // Templated
+    .o_sat_elem_2a        (sat_elem_2a),
     .o_slide_dwn_1a       (slide_dwn_1a),          // Templated
     .o_slide_shft_amt_1a  (slide_shft_amt_1a[63:0]), // Templated
     // Inputs

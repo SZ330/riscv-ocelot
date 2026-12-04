@@ -62,6 +62,8 @@ module tt_vec_iadd #(parameter
 		   output logic [XLEN-1:0] 	     o_slide_shft_amt_1a,
 		   output logic [VLEN/16-1:0] 	     o_sat_vnclip_pos_1a,
 		   output logic [VLEN/16-1:0] 	     o_sat_vnclip_neg_1a,
+		   output logic [VLEN/16-1:0] 	     o_vnclip_pos_edge_1a,  // signed vnclip: unrounded value == +max-1 (a +1 rounding increment saturates)
+		   output logic [VLEN/16-1:0] 	     o_vnclip_neg_edge_1a,  // signed vnclip: unrounded value == -min-1 (a +1 rounding increment brings it back into range)
 		   output logic 	     o_vnclipu_1a,
 		   output logic 	     o_vnclip_1a,
 		   output logic 	     o_avg_1a,
@@ -75,7 +77,8 @@ module tt_vec_iadd #(parameter
 		   output logic 	     o_v_tox_mv_1a,
 		   output logic 	     o_data_vld_1a,
 		   output logic [VLEN-1:0]   o_data_1a,
-		   output logic              o_satval_2a
+		   output logic              o_satval_2a,
+		   output logic [VLEN/8-1:0] o_sat_elem_2a   // bit e = element e (SEW) saturated, unmasked
 		 
 		   );
    
@@ -236,15 +239,27 @@ module tt_vec_iadd #(parameter
    always_comb begin
       satval_1a = '0;
       case(vsew_1a[1:0])
-           2'b00: for(int i=0; i<16; i++) satval_1a   |= pos_unsgn_sat_1a[i]     | pos_sgn_sat_1a[i]      | neg_sgn_sat_1a[i]     | neg_unsgn_sat_1a[i];
-           2'b01: for(int i=0; i<8;  i++) satval_1a   |= pos_unsgn_sat_1a[i*2+1] | pos_sgn_sat_1a[i*2+1]  | neg_sgn_sat_1a[i*2+1] | neg_unsgn_sat_1a[i*2+1];
-           2'b10: for(int i=0; i<4;  i++) satval_1a   |= pos_unsgn_sat_1a[i*4+3] | pos_sgn_sat_1a[i*4+3]  | neg_sgn_sat_1a[i*4+3] | neg_unsgn_sat_1a[i*4+3];
-           2'b11: satval_1a = '0;
+           2'b00: for(int i=0; i<VLEN/8;  i++) satval_1a   |= pos_unsgn_sat_1a[i]     | pos_sgn_sat_1a[i]      | neg_sgn_sat_1a[i]     | neg_unsgn_sat_1a[i];
+           2'b01: for(int i=0; i<VLEN/16; i++) satval_1a   |= pos_unsgn_sat_1a[i*2+1] | pos_sgn_sat_1a[i*2+1]  | neg_sgn_sat_1a[i*2+1] | neg_unsgn_sat_1a[i*2+1];
+           2'b10: for(int i=0; i<VLEN/32; i++) satval_1a   |= pos_unsgn_sat_1a[i*4+3] | pos_sgn_sat_1a[i*4+3]  | neg_sgn_sat_1a[i*4+3] | neg_unsgn_sat_1a[i*4+3];
+           2'b11: for(int i=0; i<VLEN/64; i++) satval_1a   |= pos_unsgn_sat_1a[i*8+7] | pos_sgn_sat_1a[i*8+7]  | neg_sgn_sat_1a[i*8+7] | neg_unsgn_sat_1a[i*8+7];
            default: satval_1a  = 'x;
       endcase
    end
          
    always_ff@(posedge i_clk) o_satval_2a <= satval_1a;
+
+   logic [VLEN/8-1:0] sat_elem_1a;
+   always_comb begin
+      sat_elem_1a = '0;
+      case(vsew_1a[1:0])
+           2'b00: for(int e=0; e<VLEN/8;  e++) sat_elem_1a[e] = pos_unsgn_sat_1a[e]     | pos_sgn_sat_1a[e]     | neg_sgn_sat_1a[e]     | neg_unsgn_sat_1a[e];
+           2'b01: for(int e=0; e<VLEN/16; e++) sat_elem_1a[e] = pos_unsgn_sat_1a[e*2+1] | pos_sgn_sat_1a[e*2+1] | neg_sgn_sat_1a[e*2+1] | neg_unsgn_sat_1a[e*2+1];
+           2'b10: for(int e=0; e<VLEN/32; e++) sat_elem_1a[e] = pos_unsgn_sat_1a[e*4+3] | pos_sgn_sat_1a[e*4+3] | neg_sgn_sat_1a[e*4+3] | neg_unsgn_sat_1a[e*4+3];
+           default: for(int e=0; e<VLEN/64; e++) sat_elem_1a[e] = pos_unsgn_sat_1a[e*8+7] | pos_sgn_sat_1a[e*8+7] | neg_sgn_sat_1a[e*8+7] | neg_unsgn_sat_1a[e*8+7];
+      endcase
+   end
+   always_ff@(posedge i_clk) o_sat_elem_2a <= sat_elem_1a;
 
    always_comb begin
       wrmask_data_1a  = 'x;
@@ -339,11 +354,15 @@ module tt_vec_iadd #(parameter
    logic inst_sign_ext_1a; assign inst_sign_ext_1a = vsra_1a  | vnsra_1a | vssra_1a | o_vnclip_1a; //MM Nov 5 2021: Remove implicit wire.
 
    //for narrow ops, in the seocnd cycle the shift amount comes from upper half.
+   //The .vi shift/clip immediate is a zero-extended uimm5 (RVV 1.0 11.6-12.5).  The immediate arrives sign-extended
+   //(simm5) in final_src1, which would turn bit 5 of the shift amount on for uimm5 values 16..31 whenever the shift
+   //amount is 6 bits wide (SEW=64 shifts, and 64->32 narrowing shift/clip).  Clear it for OPIVI.
+   wire [$clog2(XLEN)-1:0] shft_imm_mask_1a = (funct3_1a[2:0] == `OPIVI) ? {1'b0,{($clog2(XLEN)-1){1'b1}}} : {$clog2(XLEN){1'b1}};
    always_comb begin
-      for(int i=0;      i<VLEN/16;i++)  shft_amt_1a[i] = (shft_nrw_1a & i_iterate_cnt_1a[0]) ? final_src1_1a[VLEN/2+i*8+:$clog2(XLEN)] & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])))
-                                                                                             : final_src1_1a[       i*8+:$clog2(XLEN)] & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])));
+      for(int i=0;      i<VLEN/16;i++)  shft_amt_1a[i] = (shft_nrw_1a & i_iterate_cnt_1a[0]) ? final_src1_1a[VLEN/2+i*8+:$clog2(XLEN)] & shft_imm_mask_1a & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])))
+                                                                                             : final_src1_1a[       i*8+:$clog2(XLEN)] & shft_imm_mask_1a & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])));
 
-      for(int i=VLEN/16;i<VLEN/8; i++)  shft_amt_1a[i] =                                       final_src1_1a[       i*8+:$clog2(XLEN)] & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])));
+      for(int i=VLEN/16;i<VLEN/8; i++)  shft_amt_1a[i] =                                       final_src1_1a[       i*8+:$clog2(XLEN)] & shft_imm_mask_1a & ({'0, {$clog2(XLEN)+1{1'b1}}} >> ( {2'b0,~shft_nrw_1a} + (3'h3 - vsew_1a[1:0])));
    end
       
    always_comb
@@ -391,7 +410,7 @@ module tt_vec_iadd #(parameter
                                   (sew_nrw_1a[1:0]==2'b11 && i[1:0]==2'b11)   ) ? sized_shft_amt_1a[i*2][3] ? {{8{inst_sign_ext_1a & src2_rs8_1a [i*16+15 ]}},src2_rs8_1a[i*16+8+:8]} : src2_rs8_1a[i*16+:16]
 	                                                                        : sized_shft_amt_1a[i*2][3] ?                                                 src2_rs8_1a[i*16+8+:16] : src2_rs8_1a[i*16+:16];
 	
-	o_src2_rs16_dm1to0_1a[i][15:0] = sized_shft_amt_1a[i*2][3]    ? {src2_rs8_1a[i*16+0+:8],o_src2_rs8_dm1to0_1a[i*2+1][7:0]}
+	o_src2_rs16_dm1to0_1a[i][15:0] = sized_shft_amt_1a[i*2][3]    ? {src2_rs8_1a[i*16+0+:8],o_src2_rs8_dm1to0_1a[i*2][7:0]}
 					                              : {o_src2_rs8_dm1to0_1a[i*2][7:0],8'd0};
      end
    assign src2_rs16_1a[VLEN+:16] = '0;
@@ -402,7 +421,7 @@ module tt_vec_iadd #(parameter
 	src2_rs32_1a[i*32+:32] = ((sew_nrw_1a[1:0]==2'b10        ) ||
                                   (sew_nrw_1a[1:0]==2'b11 && i[0])   ) ? sized_shft_amt_1a[i*4][4] ? {{16{inst_sign_ext_1a & src2_rs16_1a [i*32+31 ]}},src2_rs16_1a[i*32+16+:16]} : src2_rs16_1a[i*32+:32]
 	                                                               : sized_shft_amt_1a[i*4][4] ?                                                   src2_rs16_1a[i*32+16+:32]  : src2_rs16_1a[i*32+:32];
-	o_src2_rs32_dm1to0_1a[i][31:0] = sized_shft_amt_1a[i*4][4]    ? {src2_rs16_1a[i*32+0+:16],o_src2_rs16_dm1to0_1a[i*2+1][15:0]}
+	o_src2_rs32_dm1to0_1a[i][31:0] = sized_shft_amt_1a[i*4][4]    ? {src2_rs16_1a[i*32+0+:16],o_src2_rs16_dm1to0_1a[i*2][15:0]}
                                                                       : {o_src2_rs16_dm1to0_1a[i*2][15:0],16'd0};
      end
    assign src2_rs32_1a[VLEN+:32] = '0;
@@ -414,7 +433,7 @@ module tt_vec_iadd #(parameter
 	src2_rs64_1a[i*64+:64] = (sew_nrw_1a[1:0]==2'b11 | i[0])      ? sized_shft_amt_1a[i*8][5] ? {{32{inst_sign_ext_1a & src2_rs32_1a [i*64+63 ]}},src2_rs32_1a[i*64+32+:32]} : src2_rs32_1a[i*64+:64]
                                                                       : sized_shft_amt_1a[i*8][5] ?                                                   src2_rs32_1a[i*64+32+:64]  : src2_rs32_1a[i*64+:64];
 	
-	o_src2_rs64_dm1to0_1a[i][63:0] = sized_shft_amt_1a[i*8][5]    ? {src2_rs32_1a[i*64+0+:32],o_src2_rs32_dm1to0_1a[i*2+1][31:0]}
+	o_src2_rs64_dm1to0_1a[i][63:0] = sized_shft_amt_1a[i*8][5]    ? {src2_rs32_1a[i*64+0+:32],o_src2_rs32_dm1to0_1a[i*2][31:0]}
                                                                       : {o_src2_rs32_dm1to0_1a[i*2][31:0],32'd0}; 
      end
    assign src2_rs64_1a[VLEN+:64] = '0;
@@ -455,6 +474,31 @@ module tt_vec_iadd #(parameter
    	     2'b01:   for(int i=0;i<VLEN/32; i++) o_sat_vnclip_neg_1a[i] =  o_vnclip_1a & ~(&src2_rs64_1a[i* 32+15+:17]) & final_src2_1a[i* 32+ 31];
    	     2'b10:   for(int i=0;i<VLEN/64; i++) o_sat_vnclip_neg_1a[i] =  o_vnclip_1a & ~(&src2_rs64_1a[i* 64+31+:33]) & final_src2_1a[i* 64+ 63];
    	     2'b11:   for(int i=0;i<VLEN/128;i++) o_sat_vnclip_neg_1a[i] =  o_vnclip_1a & ~(&src2_rs64_1a[i*128+63+:65]) & final_src2_1a[i*128+127];
+      endcase
+   end
+
+   //Rounding is applied before the saturation check (RVV 1.0 12.5): flag the two signed values adjacent to the range
+   //boundary so that tt_vec_imul can combine them with the rounding increment.
+   always_comb begin
+      o_vnclip_pos_edge_1a = 'x;
+      o_vnclip_neg_edge_1a = 'x;
+      case(vsew_1a[1:0])
+   	     2'b00:   for(int i=0;i<VLEN/16; i++) begin
+		o_vnclip_pos_edge_1a[i] = o_vnclip_1a & ~(|src2_rs64_1a[i* 16+ 7+: 9]) & (&src2_rs64_1a[i* 16+:  7]);
+		o_vnclip_neg_edge_1a[i] = o_vnclip_1a &  (&src2_rs64_1a[i* 16+ 8+: 8]) & ~src2_rs64_1a[i* 16+ 7] & (&src2_rs64_1a[i* 16+:  7]);
+	     end
+   	     2'b01:   for(int i=0;i<VLEN/32; i++) begin
+		o_vnclip_pos_edge_1a[i] = o_vnclip_1a & ~(|src2_rs64_1a[i* 32+15+:17]) & (&src2_rs64_1a[i* 32+: 15]);
+		o_vnclip_neg_edge_1a[i] = o_vnclip_1a &  (&src2_rs64_1a[i* 32+16+:16]) & ~src2_rs64_1a[i* 32+15] & (&src2_rs64_1a[i* 32+: 15]);
+	     end
+   	     2'b10:   for(int i=0;i<VLEN/64; i++) begin
+		o_vnclip_pos_edge_1a[i] = o_vnclip_1a & ~(|src2_rs64_1a[i* 64+31+:33]) & (&src2_rs64_1a[i* 64+: 31]);
+		o_vnclip_neg_edge_1a[i] = o_vnclip_1a &  (&src2_rs64_1a[i* 64+32+:32]) & ~src2_rs64_1a[i* 64+31] & (&src2_rs64_1a[i* 64+: 31]);
+	     end
+   	     2'b11:   for(int i=0;i<VLEN/128;i++) begin
+		o_vnclip_pos_edge_1a[i] = o_vnclip_1a & ~(|src2_rs64_1a[i*128+63+:65]) & (&src2_rs64_1a[i*128+: 63]);
+		o_vnclip_neg_edge_1a[i] = o_vnclip_1a &  (&src2_rs64_1a[i*128+64+:64]) & ~src2_rs64_1a[i*128+63] & (&src2_rs64_1a[i*128+: 63]);
+	     end
       endcase
    end
 
