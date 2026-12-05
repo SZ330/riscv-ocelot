@@ -136,7 +136,10 @@ localparam ADDRWIDTH=40;
       logic       reductop;
       logic       onecycle_iterate;
       logic       onecycle_nrwop;   // Narrowing op that doesn't need additional operand
-      logic [$clog2(VLEN):0] replay_cnt;
+      // sized by MAX_VLEN, not the package VLEN (=256): tt_id.sv loads it with id_replay_cnt_start (up to
+      // 2*VLEN-1 for an iterate op at SEW=8, LMUL=8: 1023 at VLEN=512, 4095 at 2048); a 9-bit field
+      // truncated it and the op replayed too few times (rvv_iterate vslideup.vx e8 m8 at VLEN=512)
+      logic [$clog2(MAX_VLEN):0] replay_cnt;
       logic [7:0] addrp2_incr;
       logic [7:0] addrp1_incr;
       logic [7:0] addrp0_incr;

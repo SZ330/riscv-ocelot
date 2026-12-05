@@ -36,6 +36,19 @@ trait VecLSGenConstants {
   val VL_W         = log2Ceil(VLEN + 1) // 9 for VLEN=256, 10 for 512, 11 for 1024, 12 for 2048
   val VSTART_W     = log2Ceil(8*VLEN/8) // should be 13 in OVI (add padding)
   val ELEM_IDX_W   = 14                 // width of an absolute architectural element index (matches OVI completed_vstart)
+
+  // True iff the VPU load reshaper (lrm_model.sv:50) reverses the returned beat for this load, i.e. the
+  // VPU's tt_scoreboard_ovi.sv load_stride_eew is N1/N2/N4: strided, not indexed, not segmented and
+  // stride == -(1|2|4) * EEW bytes. Only then may a load generator return data in the reversed layout
+  // (LoadPacket.dir = 1, el_off counted from the high end of the DMEM beat); every other load is P1.
+  // Computed from the full 64-bit stride exactly like the VPU (ConfigInfo.is_good_stride used to disagree for
+  // e32 +-16 B and e64 +-16/+-32 B because of a 2-bit shift-amount wrap, now fixed below; this stays the
+  // independent mirror of tt_scoreboard_ovi.sv). Unit/whole/mask loads have a forced-positive stride.
+  def vpuReversesLoad(stride: SInt, eew_enc: UInt, is_index: Bool, use_seg_constraint: Bool): Bool = {
+    val mag = (0.S(64.W) - stride).asUInt
+    val n124 = (mag === (1.U << eew_enc)) || (mag === (2.U << eew_enc)) || (mag === (4.U << eew_enc))
+    (stride < 0.S) && n124 && !is_index && !use_seg_constraint
+  }
 }
 
 class ConfigInfo(override val VLEN: Int, override val DMEM_WIDTH: Int)(implicit p: Parameters)
@@ -132,8 +145,11 @@ extends BoomModule with VecLSGenConstants {
 
   val strideIs0   = (isStride && (rs2_data === 0.U))
   val strideIs1   = (isStride && ((rs2_data === (seg_count << (instWidth + 0.U))) || (rs2_data.asSInt === (-(seg_count << (instWidth + 0.U)).asSInt)))) || (isUnit) || (isWhole) || (isMaskLS)
-  val strideIs2   = (isStride && ((rs2_data === (seg_count << (instWidth + 1.U))) || (rs2_data.asSInt === (-(seg_count << (instWidth + 1.U)).asSInt))))
-  val strideIs4   = (isStride && ((rs2_data === (seg_count << (instWidth + 2.U))) || (rs2_data.asSInt === (-(seg_count << (instWidth + 2.U)).asSInt))))
+  // shift amounts use +& : instWidth + 1.U / + 2.U were 2-bit adds that wrapped for EEW >= 32 (e32 "4*EEW" was 1 B,
+  // e64 "2*EEW"/"4*EEW" were 1/2 B), so +-16 B (e32) and +-16/+-32 B (e64) were not good strides and misaligned
+  // strides of 1/2 B were taken for good ones (packer with a 2x/4x stride_enc, VPU reshaping P1: silent wrong data)
+  val strideIs2   = (isStride && ((rs2_data === (seg_count << (instWidth +& 1.U))) || (rs2_data.asSInt === (-(seg_count << (instWidth +& 1.U)).asSInt))))
+  val strideIs4   = (isStride && ((rs2_data === (seg_count << (instWidth +& 2.U))) || (rs2_data.asSInt === (-(seg_count << (instWidth +& 2.U)).asSInt))))
   val strideIsNeg = rs2_data(63)
 
   // ========= Whole Load/Store Decoder ========

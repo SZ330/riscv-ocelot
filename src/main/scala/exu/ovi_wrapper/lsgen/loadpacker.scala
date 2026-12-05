@@ -117,7 +117,10 @@ extends Module with VecLSGenConstants {
   val dmem_max   = RegInit(0.U(DMEM_ENC.W)) // max elements to fit in DMEM
 
   // mask offs and widths (to read CTR fields: <msb> [GROUP_ID, EL_ID, STRIDE_ID, SEG_ID] <lsb>)
-  val seg_mask_off      = 0.U
+  // Field offsets are sized for any bit position of the CTR (up to 3+2+8+3 = 16): with an unsized 0.U the
+  // sums were 3 bits wide and v_group_mask_off wrapped once seg_enc+stride_enc+log2(VLEN/8)-eew_enc >= 8.
+  val OFF_W             = log2Ceil(CTR_WIDTH + 1)
+  val seg_mask_off      = 0.U(OFF_W.W)
   val seg_mask_width    = seg_enc
   val stride_mask_off   = seg_mask_off + seg_mask_width
   val stride_mask_width = stride_enc
@@ -125,6 +128,14 @@ extends Module with VecLSGenConstants {
   val el_mask_width     = log2Ceil(VLEN_BYTES).U - eew_enc // eq to log2Ceil(VLEN_BYTES >> eew_enc)
   val v_group_mask_off  = el_mask_off + el_mask_width
   val v_group_mask_width = emul_enc
+
+  // x with all bits below bit n cleared, as wide as x/CTR. Replaces x & ~((1.U << n) - 1.U), whose mask was
+  // only 2^width(n) bits wide (8 bits here) and therefore also cleared every CTR bit >= 8 (element >= 64 for
+  // e8 stride 4*EEW at VLEN=128, element >= 256 for any stride at VLEN >= 512).
+  def clear_below(x: UInt, n: UInt): UInt = {
+    val w = x.getWidth max CTR_WIDTH
+    x & (Fill(w, 1.U(1.W)) << n)(w-1, 0)
+  }
 
   // split ctr into specific fields
   def split_ctr(ctr: UInt): CTR_INFO = {
@@ -150,13 +161,13 @@ extends Module with VecLSGenConstants {
 
   // elements until the next EMUL_FIELD in CTR
   val vreg_constraint = (
-    (EEW_CTR & ~((1.U << v_group_mask_off) - 1.U)) +    // clear all fields except the EMUL_FIELD
+    clear_below(EEW_CTR, v_group_mask_off) +            // clear all fields except the EMUL_FIELD
     (1.U << v_group_mask_off)                           // add one to the EMUL_FIELD (to get to next group_id)
   ) - EEW_CTR                                           // take distance of value from current ctr
 
   // elements until the next EL_ID_FIELD in CTR (to force and not pack across segments to reduce hardware complexity)
   val seg_constraint = (
-    (EEW_CTR & ~((1.U << el_mask_off) - 1.U)) +         // clear all fields upto the EL_ID_FIELD
+    clear_below(EEW_CTR, el_mask_off) +                 // clear all fields upto the EL_ID_FIELD
     (1.U << el_mask_off)                                // add one to the EL_ID_FIELD (to get to next el_id)
   ) - EEW_CTR                                           // take distance of value from current ctr
 
@@ -198,7 +209,7 @@ extends Module with VecLSGenConstants {
   val el_off = Mux(
     (split_ctr(EEW_CTR).stride_id === 0.U), // stride_id = 0 means within the valid EEW chunk (so no need to look past)
     0.U, (
-      (EEW_CTR & ~((1.U << el_mask_off) - 1.U)) + // clear all fields under the EL_ID_FIELD
+      clear_below(EEW_CTR, el_mask_off) +         // clear all fields under the EL_ID_FIELD
       (1.U << el_mask_off)                        // add one to the EL_ID_FIELD (to get to next el_id)
     ) - EEW_CTR                                   // take distance of value from current ctr
   )
@@ -250,7 +261,7 @@ extends Module with VecLSGenConstants {
   // negative stride: -(segment base - seg_id) in EEWs, evaluated in (width-expanding) signed arithmetic so that
   // seg_id > segment base (e.g. 2nd field of segment 0) yields +seg_id instead of wrapping modulo 2^N
   def neg_stride_off(ctr: UInt, seg_id: UInt): SInt =
-    ((seg_id.zext -& (ctr & ~((1.U << seg_mask_width) - 1.U)).zext) << eew_enc)
+    ((seg_id.zext -& clear_below(ctr, seg_mask_width).zext) << eew_enc)
 
   val addr_off = (Mux(
     stride_dir,
@@ -331,7 +342,14 @@ extends Module with VecLSGenConstants {
         EEW_CTR := EEW_CTR + ctr_inc_val
 
         // -- Wrap increment dmem offset --
-        when (dmem_constraint_met) {
+        // Negative-stride segment loads: fields ascend inside a segment but segments descend, so the next
+        // packet's DMEM offset is not dmem_off + ctr_inc_val (wrong by 4 B on every other segment for
+        // vlsseg2e8 stride -2); re-derive it (low_off, P1 layout) from the next packet's address instead.
+        val next_ctr = EEW_CTR + ctr_inc_val
+        val next_seg_addr = (base_addr.asSInt + neg_stride_off(next_ctr, split_ctr(next_ctr).seg_id)).asUInt
+        when (stride_dir && use_seg_constraint) {
+          dmem_off := next_seg_addr(ADDR_BREAK-1, 0) >> eew_enc
+        }.elsewhen (dmem_constraint_met) {
           dmem_off := 0.U
         }.otherwise {
           dmem_off := dmem_off + ctr_inc_val

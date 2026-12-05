@@ -355,8 +355,10 @@ module tt_vec_div_unit
    logic [4:0] fp32_div_exc;             // Exception flags
    
    // Current element being processed for integer operations
-   logic [7:0] int_element_idx;
-   logic [7:0] int_elements_per_reg;
+   // sized for VLEN/8 elements (SEW=8): 8 bits held only 255, so at VLEN=2048 elements_per_reg (256) became 0
+   // and int_operation_complete never fired for SEW=8 vdiv/vrem
+   logic [$clog2(VLEN/8):0] int_element_idx;
+   logic [$clog2(VLEN/8):0] int_elements_per_reg;
    logic int_operation_complete;
 
    // FP division result storage (accumulates results per element)
@@ -635,19 +637,20 @@ module tt_vec_div_unit
       int_div_rs2 = '0;
       
       if (int_div_state == INT_BUSY) begin
-         // Extract current element data based on SEW
+         // Extract current element data based on SEW. The divider is 64-bit (XLEN=64), so for vdiv/vrem the
+         // SEW-wide operands must be sign-extended (they were zero-extended: signed ops returned unsigned results)
          case (stored_sew)
             2'b00: begin // SEW=8
-               int_div_rs1 = {56'b0, src1_sew8[int_element_idx]};
-               int_div_rs2 = {56'b0, src2_sew8[int_element_idx]};
+               int_div_rs1 = {{56{stored_is_signed_op & src1_sew8[int_element_idx][7]}}, src1_sew8[int_element_idx]};
+               int_div_rs2 = {{56{stored_is_signed_op & src2_sew8[int_element_idx][7]}}, src2_sew8[int_element_idx]};
             end
             2'b01: begin // SEW=16
-               int_div_rs1 = {48'b0, src1_sew16[int_element_idx]};
-               int_div_rs2 = {48'b0, src2_sew16[int_element_idx]};
+               int_div_rs1 = {{48{stored_is_signed_op & src1_sew16[int_element_idx][15]}}, src1_sew16[int_element_idx]};
+               int_div_rs2 = {{48{stored_is_signed_op & src2_sew16[int_element_idx][15]}}, src2_sew16[int_element_idx]};
             end
             2'b10: begin // SEW=32
-               int_div_rs1 = {32'b0, src1_sew32[int_element_idx]};
-               int_div_rs2 = {32'b0, src2_sew32[int_element_idx]};
+               int_div_rs1 = {{32{stored_is_signed_op & src1_sew32[int_element_idx][31]}}, src1_sew32[int_element_idx]};
+               int_div_rs2 = {{32{stored_is_signed_op & src2_sew32[int_element_idx][31]}}, src2_sew32[int_element_idx]};
             end
             2'b11: begin // SEW=64
                int_div_rs1 = src1_sew64[int_element_idx];

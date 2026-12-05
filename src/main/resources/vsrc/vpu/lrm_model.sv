@@ -43,7 +43,12 @@ module lrm_model #(
    logic [OVI_DATA_WIDTH-1:0] post_sign_adj;   // Reverse negative stride
    logic [OVI_DATA_WIDTH-1:0] post_off_adj;    // Aligh first element to byte 0
    logic [OVI_DATA_WIDTH-1:0] post_stride_adj; // Pack element together
-   logic [OVI_DATA_WIDTH-1:0] post_id_adj;     // Shift to final position
+   // Shift to final position. SEG_PAD_BITS of headroom above the OVI word: in segment mode field f of element
+   // el_id sits at byte el_id*EEW + f*EEW before the per-field right shift below; with OVI_DATA_WIDTH == VLEN
+   // (VLEN >= 512) a plain OVI-wide shift dropped every field with el_id*EEW + f*EEW >= VLEN/8 (e.g. the
+   // last element of field 1 of vlsseg2e8 at vl = VLMAX). Max f*EEW = 7 fields x 64 bits.
+   localparam SEG_PAD_BITS = 7 * 64;
+   logic [OVI_DATA_WIDTH+SEG_PAD_BITS-1:0] post_id_adj;
 
    // Reverse negative stride
    always_comb begin
@@ -155,7 +160,7 @@ module lrm_model #(
    logic [11:0] id_shift_amt;
    logic [11:0] seg_shift_amt;
    assign id_shift_amt = {el_id, 3'h0} << eew;
-   assign post_id_adj = post_stride_adj << id_shift_amt;
+   assign post_id_adj = {{SEG_PAD_BITS{1'b0}}, post_stride_adj} << id_shift_amt;
 
    always_comb begin
       for (int i=0; i<8; i++) begin
@@ -165,7 +170,7 @@ module lrm_model #(
       for (int i=0; i<8; i++) begin
          if ((i >= seg_id) && (i <= load_seg)) begin
             seg_shift_amt = {i-seg_id, 3'h0} << eew;
-            packed_data[i] = post_id_adj >> seg_shift_amt;
+            packed_data[i] = OVI_DATA_WIDTH'(post_id_adj >> seg_shift_amt);
          end
       end
    end

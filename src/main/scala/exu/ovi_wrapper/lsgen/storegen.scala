@@ -71,7 +71,11 @@ extends Module with VecLSGenConstants {
 
   // control signals
   val bypassable = (config_info.vl === 0.U) || (config_info.vstart >= config_info.vl)
-  val packable   = (config_info.stride_is_1 && config_info.is_good_seg && !config_info.is_mask)
+  // A non-segment store with stride -1*EEW is not packable: StorePacker would emit one multi-element store
+  // at the FIRST (highest) element address with VDB data in ascending element order, i.e. wrong address
+  // (misaligned trap for EEW < 64) and wrong byte order. The walker stores it one element per packet.
+  val neg_unit_stride = config_info.stride_dir && (config_info.seg_count === 1.U)
+  val packable   = (config_info.stride_is_1 && config_info.is_good_seg && !config_info.is_mask && !neg_unit_stride)
   val skipable   = (config_info.is_mask  && !config_info.is_index)
   val walkable   = (!config_info.is_mask ||  config_info.is_index)
 

@@ -1476,7 +1476,12 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
         reset.asBool) {
     idle_cycles := 0.U
   }
-  assert (!(idle_cycles.value(13)), "Pipeline has hung.")
+  // Sim-only watchdog. With a vector unit a single legal instruction can run far longer than 8192 cycles
+  // without a commit: the VPU integer divider walks one element at a time (~68 cycles/element), so vdiv at
+  // SEW=8 takes ~VLEN/8*68 cycles per register (4.4k at VLEN=512, m1; up to VLEN*68 = 139k at VLEN=2048, m8).
+  // Allow vLen*128 cycles when a vector unit is present (VLEN-generic); 8192 otherwise, as before.
+  val hangBit = if (usingVector) (log2Ceil(vLen * 128) max 13) else 13
+  assert (!(idle_cycles.value(hangBit)), "Pipeline has hung.")
 
   if (usingFPU) {
     fp_pipeline.io.debug_tsc_reg := debug_tsc_reg

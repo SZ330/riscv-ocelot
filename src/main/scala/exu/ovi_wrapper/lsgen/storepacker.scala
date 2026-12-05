@@ -58,12 +58,20 @@ extends Module with VecLSGenConstants {
   val dmem_max = RegInit(0.U(DMEM_ENC.W))  // max elements to fit in DMEM
 
   // mask offs and widths (to read CTR fields: <msb> [GROUP_ID, EL_ID, SEG_ID] <lsb>)
-  val seg_mask_off      = 0.U
+  // sized like the CTR (see LoadPacker): an unsized 0.U made every offset 3 bits wide
+  val OFF_W             = log2Ceil(CTR_WIDTH + 1)
+  val seg_mask_off      = 0.U(OFF_W.W)
   val seg_mask_width    = seg_enc
   val el_mask_off       = seg_mask_off + seg_mask_width    // remember this is the mask for el_id. nothing to do with masked stores
   val el_mask_width     = log2Ceil(VLEN_BYTES).U - eew_enc // eq to log2Ceil(VLEN_BYTES >> eew_enc)
   val v_group_mask_off  = el_mask_off + el_mask_width
   val v_group_mask_width = emul_enc
+
+  // x with all bits below bit n cleared, as wide as x/CTR (x & ~((1.U << n) - 1.U) had an 8-bit mask, see LoadPacker)
+  def clear_below(x: UInt, n: UInt): UInt = {
+    val w = x.getWidth max CTR_WIDTH
+    x & (Fill(w, 1.U(1.W)) << n)(w-1, 0)
+  }
 
   // ======== Packing Constraints ========
 
@@ -75,7 +83,7 @@ extends Module with VecLSGenConstants {
 
   // constraint to the next element id
   val seg_constraint = (
-    (EEW_CTR & ~((1.U << el_mask_off)-1.U)) +
+    clear_below(EEW_CTR, el_mask_off) +
     (1.U << el_mask_off)
   ) - EEW_CTR
 
@@ -134,7 +142,7 @@ extends Module with VecLSGenConstants {
 
   // negative stride: -(segment base - seg_id) in EEWs, evaluated in (width-expanding) signed arithmetic so that
   // seg_id > segment base (e.g. 2nd field of segment 0) yields +seg_id instead of wrapping modulo 2^N
-  val neg_seg_base = (EEW_CTR & ~((1.U<<seg_mask_width)-1.U)).zext
+  val neg_seg_base = clear_below(EEW_CTR, seg_mask_width).zext
   val neg_seg_id   = (EEW_CTR & ((1.U<<seg_mask_width)-1.U)).zext
   val addr_off = (Mux(
     stride_dir,

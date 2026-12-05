@@ -76,6 +76,10 @@ extends Module with VecLSGenConstants {
   val is_mask    = io.start.bits.is_mask
   val base_addr  = io.start.bits.base_addr
   val use_seg_constraint = io.use_seg_constraint
+
+  // reversed return-data layout only when the VPU's lrm_model.sv reverses too: strided, non-segment, stride
+  // exactly -1/-2/-4 EEW (load_stride_eew N1/N2/N4); any other negative stride is reshaped as P1 (see LoadWalker)
+  val vpu_reverses = vpuReversesLoad(stride, eew_enc, false.B, use_seg_constraint) // skipper: never indexed
   
   // ======== Walking state ========
 
@@ -169,7 +173,7 @@ extends Module with VecLSGenConstants {
   io.load_packet.bits.misaligned := ((current_addr & ((1.U << eew_enc) - 1.U)) =/= 0.U)
   io.load_packet.bits.last     := (state === State.SKIPPING) && (vl_constraint_met || max_ctr_met)
   io.load_packet.bits.uop      := io.start.bits.uop
-  io.load_packet.bits.dir      := stride_dir && !use_seg_constraint
+  io.load_packet.bits.dir      := vpu_reverses
   io.load_packet.bits.is_fof   := io.start.bits.is_fof
 
   // ======== Vstart Handling Constraints ========
@@ -216,7 +220,7 @@ extends Module with VecLSGenConstants {
         // -- Initialize DMEM info --
         val high_off = (((1<<(ADDR_BREAK))-1).U - base_addr(ADDR_BREAK-1, 0)) >> eew_enc // EEWs from end of DMEM (high) to base_addr
         val low_off  = (base_addr(ADDR_BREAK-1, 0)) >> eew_enc // EEWs from start of DMEM (low) to base_addr
-        dmem_off := Mux(stride_dir && !use_seg_constraint, high_off, low_off)
+        dmem_off := Mux(vpu_reverses, high_off, low_off)
         dmem_max := (DMEM_BYTES.U >> eew_enc)
       }
     }
@@ -240,7 +244,7 @@ extends Module with VecLSGenConstants {
           // realign dmem offset to the new address
           val high_off = (((1<<(ADDR_BREAK))-1).U - next_addr(ADDR_BREAK-1, 0)) >> eew_enc
           val low_off  = (next_addr(ADDR_BREAK-1, 0)) >> eew_enc
-          dmem_off := Mux(stride_dir && !use_seg_constraint, high_off, low_off)
+          dmem_off := Mux(vpu_reverses, high_off, low_off)
         }
       }
     }
@@ -292,7 +296,7 @@ extends Module with VecLSGenConstants {
         when (max_seg_id_met || skippable) {
           val high_off = (((1<<(ADDR_BREAK))-1).U - next_addr(ADDR_BREAK-1, 0)) >> eew_enc // EEWs from end of DMEM (high) to base_addr
           val low_off  = (next_addr(ADDR_BREAK-1, 0)) >> eew_enc // EEWs from start of DMEM (low) to next_addr
-          dmem_off := Mux(stride_dir && !use_seg_constraint, high_off, low_off)
+          dmem_off := Mux(vpu_reverses, high_off, low_off)
         // wrap inc dmem_off
         }.elsewhen(dmem_constraint_met) {
           dmem_off := 0.U
