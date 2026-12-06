@@ -621,7 +621,7 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   if (usingFPU && usingFDivSqrt) decode_table ++= FDivSqrtDecode.table
   if (usingRoCC) decode_table ++= RoCCDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
-  if (usingVector) decode_table ++= VDecode.table
+  if (usingVector) decode_table ++= VDecode.table; decode_table ++= SpmDecode.tableFor(usingVector, usingRoCC) // CacheFlex (TASK-8): CacheFlex rows in CF only (exu/spm-unit.scala)
 
   val inst = uop.inst
 
@@ -657,7 +657,7 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
     (uop.bp_xcpt_if,                     (Causes.breakpoint).U),
     (uop.xcpt_pf_if,                     (Causes.fetch_page_fault).U),
     (uop.xcpt_ae_if,                     (Causes.fetch_access).U),
-    (id_illegal_insn,                    (Causes.illegal_instruction).U)))
+    (SpmDecode.illegalOr(id_illegal_insn, inst, io.status), (Causes.illegal_instruction).U))) // CacheFlex (TASK-8): + mgmt ops below S-mode (CF only)
 
   uop.exception := xcpt_valid
   uop.exc_cause := xcpt_cause

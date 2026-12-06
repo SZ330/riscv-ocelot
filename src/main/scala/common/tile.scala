@@ -142,7 +142,7 @@ class BoomTile private(
   // ROCC
   val roccs = p(BuildRoCC).map(_(p))
   roccs.map(_.atlNode).foreach { atl => tlMasterXbar.node :=* atl }
-  roccs.map(_.tlNode).foreach { tl => tlOtherMastersNode :=* tl }
+  roccs.map(_.tlNode).foreach { tl => tlOtherMastersNode :=* tl }; val spmNode: Option[BundleBridgeSource[freechips.rocketchip.cacheflex.SpmL2Port]] = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(c => BundleBridgeSource(() => new freechips.rocketchip.cacheflex.SpmL2Port(c))) // CacheFlex (TASK-8): core -> L2 SPM sideband source (SIDEBAND.md), bound by chipyard CanHaveCacheFlexSpm; None outside CF
 }
 
 /**
@@ -154,7 +154,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
 
   Annotated.params(this, outer.boomParams)
 
-  val core = Module(new BoomCore()(outer.p))
+  val core = Module(new BoomCore(outer.spmNode.map(_ => outer.dcache.node.edges.out(0)))(outer.p)) // CacheFlex (TASK-8): CF cores get the dcache edge for the SPM bridge TLB (PMA)
   val lsu  = Module(new LSU()(outer.p, outer.dcache.module.edge))
 
   val ptwPorts         = ListBuffer(lsu.io.ptw, outer.frontend.module.io.ptw, core.io.ptw_tlb)
@@ -172,7 +172,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
 
   // Connect the core pipeline to other intra-tile modules
   outer.frontend.module.io.cpu <> core.io.ifu
-  core.io.lsu <> lsu.io.core
+  core.io.lsu <> lsu.io.core; outer.spmNode.foreach { n => n.bundle <> core.io.spm.get } // CacheFlex (TASK-8)
 
   //fpuOpt foreach { fpu => core.io.fpu <> fpu.io } RocketFpu - not needed in boom
   core.io.rocc := DontCare

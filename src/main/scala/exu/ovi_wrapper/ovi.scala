@@ -64,7 +64,7 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
       val rob_head_idx = Input(UInt(robAddrSz.W))
       val brupdate     = Input(new BrUpdateInfo())
       val exception    = Input(Bool())
-    }
+    }; val spm = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(_ => new OviSpmIO(vLen, coreDataBits)) // CacheFlex (TASK-8): spm_ld / spm_st data path to the SPM unit; None outside CF
   })
 
   io := DontCare
@@ -632,7 +632,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
    vpu.io.mem_fault_elem   := io.vGenIO.fault.bits.elemIdx(13, 0)
   vpu.io.store_credit := vecDataBuffer.io.credit
   vpu.io.mask_idx_credit := maskIdxBuffer.io.credit
-  
+  p(freechips.rocketchip.cacheflex.CacheFlexKey).foreach(_ => OviSpmPath(this)) // CacheFlex (TASK-8): spm_ld / spm_st data path, CF only (exu/spm-unit.scala)
   
 }
 

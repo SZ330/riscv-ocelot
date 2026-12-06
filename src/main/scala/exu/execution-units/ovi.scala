@@ -14,7 +14,7 @@ import boom.util._
  * 
  * This allows requests to be killed much closer to the OVI boundary.
  */ 
-class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
+class OviReqQueue(val num_entries: Int, val nonSpeculative: Boolean = false)(implicit p: Parameters) // CacheFlex (TASK-8): nonSpeculative = every request waits for the PNR (CF only, B12 workaround)
   extends BoomModule
 {
   val io = IO(new Bundle {
@@ -53,7 +53,7 @@ class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
     || (io.deq.bits.uop.rob_idx === io.rob_pnr_idx)
     || (!kill_on_deq && (
       !deq_is_load_store)) // <= allow non-load/store to bypass PNR
-  )
+  ); if (nonSpeculative) { io.deq.valid := entries_valid.asUInt =/= 0.U && (IsOlder(io.deq.bits.uop.rob_idx, io.rob_pnr_idx, io.rob_head_idx) || (io.deq.bits.uop.rob_idx === io.rob_pnr_idx)) } // CacheFlex (TASK-8)
 
   ////////////////////////////////////////////////////////////////
 
@@ -190,7 +190,7 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_valid = Input(Vec(coreWidth, Bool()))   // ROB commit of this cycle (vec uops only matter)
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
-  val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+  val set_vxsat = Output(Valid(UInt(robAddrSz.W))); val spm = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(c => new SpmUnitCoreIO(c)) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit. CacheFlex (TASK-8): spm = SPM unit <-> core (L2 sideband, SPM CSRs, TLB), None outside CF
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -205,7 +205,7 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
 
   ////////////////////////////////////////////////////////////////
 
-  val req_queue = Module(new OviReqQueue(8))
+  val req_queue = Module(new OviReqQueue(8, nonSpeculative = p(freechips.rocketchip.cacheflex.CacheFlexKey).isDefined)) // CacheFlex (TASK-8): B12 workaround in CF only (exu/spm-unit.scala)
   
   req_queue.io.enq <> io.req
   // The request pipeline takes several cycles to stall
@@ -312,4 +312,46 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   io.core.xcpt            := ovi_wrapper.io.xcpt
   io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
   io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
+
+  ////////////////////////////////////////////////////////////////
+  // CacheFlex (TASK-8): CacheFlex uops (custom-0 / custom-1) go to the SPM unit instead of the VPU /
+  // vset unit. They are is_unique, so the request queue holds nothing else while one is in flight.
+  // The SPM unit hands checked spm_ld / spm_st to the OviWrapper (VPU) itself. CF profiles only.
+  p(freechips.rocketchip.cacheflex.CacheFlexKey).foreach { c =>
+    val spm_unit = Module(new SpmUnit(c))
+    spm_unit.io.core <> io.core.spm.get
+    spm_unit.io.ovi  <> ovi_wrapper.io.spm.get
+    spm_unit.io.vconfig   := io.core.vconfig
+    spm_unit.io.vstart    := io.core.vstart
+    spm_unit.io.exception := io.core.exception
+
+    val deq_is_spm = SpmDecode.isSpmOpcode(req_queue.io.deq.bits.uop.inst)
+    spm_unit.io.req.valid := req_queue.io.deq.valid && deq_is_spm
+    spm_unit.io.req.bits  := req_queue.io.deq.bits
+    when (deq_is_spm) {
+      req_queue.io.deq.ready := spm_unit.io.req.ready
+      ovi_wrapper.io.req.valid := false.B
+      vec_config_unit.io.req.valid := false.B
+    }
+    spm_unit.io.vpuReq.ready := ovi_wrapper.io.req.ready
+    when (spm_unit.io.vpuReq.valid) {
+      ovi_wrapper.io.req.valid := true.B
+      ovi_wrapper.io.req.bits  := spm_unit.io.vpuReq.bits
+      req_queue.io.deq.ready   := false.B
+    }
+    assert(!(spm_unit.io.vpuReq.valid && req_queue.io.deq.valid && !deq_is_spm),
+      "CacheFlex: vector request behind an in-flight CacheFlex op")
+
+    when (spm_unit.io.resp.valid) {
+      io.resp.valid := true.B
+      io.resp.bits  := spm_unit.io.resp.bits
+    }
+    when (spm_unit.io.xcpt.valid) {
+      io.core.xcpt            := spm_unit.io.xcpt
+      io.core.xcpt_has_vstart := false.B
+    }
+    assert(!(spm_unit.io.resp.valid && (ovi_wrapper.io.resp.valid || vec_config_unit.io.resp.valid)),
+      "CacheFlex: SPM unit completion collides with a VPU / vset completion")
+    assert(!(spm_unit.io.xcpt.valid && ovi_wrapper.io.xcpt.valid), "CacheFlex: SPM unit / VPU exception collision")
+  }
 }

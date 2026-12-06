@@ -48,7 +48,7 @@ import boom.util._
 /**
  * Top level core object that connects the Frontend to the rest of the pipeline.
  */
-class BoomCore()(implicit p: Parameters) extends BoomModule
+class BoomCore(spmTlbEdge: Option[freechips.rocketchip.tilelink.TLEdgeOut] = None)(implicit p: Parameters) extends BoomModule // CacheFlex (TASK-8): spmTlbEdge = dcache edge for the SPM bridge TLB (Some only in CF)
   with HasBoomFrontendParameters // TODO: Don't add this trait
 {
   val io = new freechips.rocketchip.tile.CoreBundle
@@ -61,7 +61,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val lsu = Flipped(new boom.lsu.LSUCoreIO)
     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
     val trace = Output(Vec(coreParams.retireWidth, new TracedInstruction))
-    val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W)
+    val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W); val spm = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(c => new freechips.rocketchip.cacheflex.SpmL2Port(c)) // CacheFlex (TASK-8): SPM sideband to the private L2; None outside CF
   }
   //**********************************
   // construct all of the modules
@@ -294,13 +294,13 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                                dis_valids(w) && dis_uops(w).uses_ldq && io.lsu.ldq_full(w)).reduce(_||_)),
       ("STQ full",     () => (0 until coreWidth).map(w =>
                                dis_valids(w) && dis_uops(w).uses_stq && io.lsu.stq_full(w)).reduce(_||_))))))
-  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls))
+  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls, SpmCsrs.declsFor(p))) // CacheFlex (TASK-8): SPM ExtCSRs (Nil in SmallBobcat*)
   csr.io.inst foreach { c => c := DontCare }
   csr.io.rocc_interrupt := io.rocc.interrupt
 
   val custom_csrs = Wire(new BoomCustomCSRs)
   (custom_csrs.csrs zip csr.io.customCSRs).map { case (lhs, rhs) => lhs := rhs }
-
+  val spm_csrs: Option[SpmCsrs] = SpmCsrs.attach(csr.io.extCSRs) // CacheFlex (TASK-8): SPM CSR block, hooks tied off inside attach(); SPM unit: drive spm_csrs.get.io.{events, cf.get.*} after this line (exu/spm-csrs.scala)
   //val icache_blocked = !(io.ifu.fetchpacket.valid || RegNext(io.ifu.fetchpacket.valid))
   val icache_blocked = false.B
   csr.io.counters foreach { c => c.inc := RegNext(perfEvents.evaluate(c.eventSel)) }
@@ -1085,7 +1085,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   csr.io.ungated_clock := clock
 
   val tval_valid = csr.io.exception &&
-    csr.io.cause.isOneOf(
+    csr.io.cause.isOneOf(Seq(
       //Causes.illegal_instruction.U, we currently only write 0x0 for illegal instructions
       Causes.breakpoint.U,
       Causes.misaligned_load.U,
@@ -1095,7 +1095,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       Causes.fetch_access.U,
       Causes.load_page_fault.U,
       Causes.store_page_fault.U,
-      Causes.fetch_page_fault.U)
+      Causes.fetch_page_fault.U) ++ SpmCsrs.tvalCauses) // CacheFlex (TASK-8): + CAUSE_SPM_FAULT (stval = spm_off / x[rs1]) in CF profiles only
 
   csr.io.tval := Mux(tval_valid,
     RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)), 0.U)
@@ -1735,7 +1735,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   io.ptw.ptbr       := csr.io.ptbr
   io.ptw.status     := csr.io.status
   io.ptw.pmp        := csr.io.pmp
-  io.ptw.sfence     := io.ifu.sfence
+  io.ptw.sfence     := io.ifu.sfence; spmTlbEdge.foreach(e => SpmCoreHookup(this, e)) // CacheFlex (TASK-8): SPM unit hookup, CF only (exu/spm-unit.scala)
 
   //-------------------------------------------------------------
   //-------------------------------------------------------------
