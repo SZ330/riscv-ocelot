@@ -22,6 +22,11 @@
 //    load-generator packets from the buffer / forwards the store-generator packets here; this unit sends
 //    one ST with the active-byte mask before OviWrapper signals memop_sync_end.
 //  * spm_cp / spm_wb / spm_config / spm_allocate / spm_deallocate execute completely here.
+//  * CacheFlex (TASK-8) spm_deallocate PRESERVE: a read-only DL_CHK pass streams the logical offset of
+//    every live slot owned by spm_ctl.OWNER_ID in the returned ways; each spill target
+//    [backing + off, +64) is checked here (no 2^64 wrap, below 2^paddrBits, PMA-cacheable main memory
+//    through the bridge TLB in passthrough mode) before the DEALLOC (owner-scoped spill) is sent; any
+//    bad target -> spm_fault BACKING_INVALID with zero effect (ISA_ABI §2 "Spill target validity").
 // Stage A supports spans of one slot (vlenb <= 64 B, VLEN <= 512); wider VLENs are deferred.
 // Every encoding, field, fault code, cause and geometry value comes from cacheflex.contracts.
 //******************************************************************************
@@ -141,6 +146,18 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   require(C.BRIDGE_GRAN_VLENB == 1 && C.BRIDGE_GRAN_SLOT64 == 0)
   require(C.bridgeAlign_SLOT64(vlenb) == C.bridgeBytes_SLOT64(vlenb) && C.bridgeAlign_VLENB(vlenb) == C.bridgeBytes_VLENB(vlenb))
   require(c.nSets * slotBytes == C.L2_WAY_BYTES)
+  // CacheFlex (TASK-8): the precise-check order below (legality -> SPM side NOT_ENABLED, MISALIGNED,
+  // BOUNDS, OWNER -> regular side misaligned, page fault, access fault) is the registry's
+  // isa.exceptions.bridge_priority; fail elaboration if the generated order or causes ever differ.
+  require(C.BRIDGE_PRIORITY.map(e => (e._1, e._3)) == Seq(1 -> "ILLEGAL_INSTRUCTION", 2 -> "NOT_ENABLED",
+    3 -> "MISALIGNED", 4 -> "BOUNDS", 5 -> "OWNER", 6 -> "ADDR_MISALIGNED", 7 -> "PAGE_FAULT", 8 -> "ACCESS_FAULT"),
+    "CacheFlex SPM unit: registry bridge_priority differs from the implemented check order")
+  require(C.BRIDGE_PRIORITY.map(e => (e._4, e._5)) == Seq(
+    (Causes.illegal_instruction, Causes.illegal_instruction)) ++ Seq.fill(4)((C.CAUSE_SPM_FAULT, C.CAUSE_SPM_FAULT)) ++ Seq(
+    (Causes.misaligned_load, Causes.misaligned_store), (Causes.load_page_fault, Causes.store_page_fault),
+    (C.CAUSE_BRIDGE_SRC_ACCESS_FAULT, C.CAUSE_BRIDGE_DST_ACCESS_FAULT)) &&
+    C.CAUSE_BRIDGE_SRC_ACCESS_FAULT == Causes.load_access && C.CAUSE_BRIDGE_DST_ACCESS_FAULT == Causes.store_access,
+    "CacheFlex SPM unit: registry bridge_priority causes differ from the implemented causes")
   val dmemBits = coreDataBits
 
   val io = IO(new Bundle {
@@ -225,14 +242,15 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   // ---------------------------------------------------------------- vector-op legality (VS checked at decode)
   // Masked spm_ld into v0 (vd == 0, vm == 0): the VPU rejects the equivalent vle<SEW>.v v0,(rs1),v0.t
   // (RVV reserved overlap) as illegal only after the LD (tag = 1) has converted / tagged the slot, so it is
-  // made illegal here, before any sideband request. DEVIATION from the spike model / spmref.py, which
-  // execute it (mask sampled before vd is written). Masked spm_st from v0 executes as in the model.
+  // made illegal here, before any sideband request. CacheFlex (TASK-8): this is now the ISA rule (ISA_ABI
+  // §2 "Vector-access legality", registry 1.5.0 vector_access.mask_overlap) and the spike model agrees.
+  // Masked spm_st with vs3 = v0 is legal (vs3 is a source) and executes.
   val ldV0Masked = isLd && inst(C.FMT_SPM_V_VM_LSB) === 0.U &&
                    inst(C.FMT_SPM_V_VD_VS3_LSB + C.FMT_SPM_V_VD_VS3_WIDTH - 1, C.FMT_SPM_V_VD_VS3_LSB) === 0.U
   val vIllegal = vcfg.vtype.vill || vcfg.vtype.vlmul_sign || vcfg.vtype.vlmul_mag =/= 0.U || vstartR =/= 0.U || ldV0Masked
 
   // ---------------------------------------------------------------- FSM
-  private val stEnum = Enum(23)
+  private val stEnum = Enum(26)
   val sIdle = stEnum(0)
   val sDec = stEnum(1)
   val sCheck = stEnum(2)
@@ -256,6 +274,9 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   val sDlW = stEnum(20)
   val sResp = stEnum(21)
   val sXcpt = stEnum(22)
+  val sDlChk = stEnum(23)    // CacheFlex (TASK-8): PRESERVE spill-target pre-check (DL_CHK pass)
+  val sDlChkW = stEnum(24)
+  val sDlTlb = stEnum(25)
   val state = RegInit(sIdle)
 
   val xCause   = Reg(UInt(io.xcpt.bits.cause.getWidth.W))
@@ -267,6 +288,8 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   val ldBuf    = Reg(UInt(vLen.W))
   val stBytes  = Reg(Vec(vlenb, UInt(8.W)))
   val stMask   = Reg(Vec(vlenb, Bool()))
+  val dlBad    = Reg(Bool())                 // CacheFlex (TASK-8): some spill target is invalid
+  val dlTgt    = Reg(UInt(c.paddrBits.W))    // spill target under the TLB PMA lookup (< 2^paddrBits)
 
   def raise(cause: UInt, tval: UInt, fcode: Option[UInt]): Unit = {
     xCause  := cause
@@ -306,6 +329,12 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   io.core.tlbReq.bits.passthrough := false.B
   io.core.tlbReq.bits.size := lgBytes
   io.core.tlbReq.bits.cmd  := Mux(isCp, M_XRD, M_XWR)
+  when (state === sDlTlb) {   // CacheFlex (TASK-8): spill target = physical address, PMA lookup only
+    io.core.tlbReq.bits.vaddr := dlTgt
+    io.core.tlbReq.bits.passthrough := true.B
+    io.core.tlbReq.bits.size := log2Ceil(slotBytes).U
+    io.core.tlbReq.bits.cmd  := M_XWR
+  }
   io.core.tlbReq.bits.prv  := io.core.status.dprv
   io.core.tlbReq.bits.v    := io.core.status.dv
   io.vpuReq.valid := state === sVpu
@@ -363,6 +392,7 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
       } .elsewhen (isDl) {
         when (dlIllegal) { spmFaultRaise(C.SPM_FAULT_ILLEGAL_WAY_BITMAP.U, rs1) }
           .elsewhen (dlNoBack) { spmFaultRaise(C.SPM_FAULT_BACKING_INVALID.U, rs1) }
+          .elsewhen (dlPreserve) { state := sDlChk }   // CacheFlex (TASK-8): spill targets first
           .otherwise { state := sDl }
       } .otherwise {
         illegal()   // unreachable: only CacheFlex patterns are routed here
@@ -514,12 +544,52 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
         complete(0.U)
       }
     }
+    // ---- CacheFlex (TASK-8) spm_deallocate PRESERVE: spill target validity before any effect.
+    // DL_CHK streams the logical offset of each live slot owned by spm_ctl.OWNER_ID (req.owner) in the
+    // returned ways (pre-dealloc WAY_MAP), then a terminator. Each target [backing + off, +64) must not
+    // wrap past 2^64, must lie below 2^paddrBits (the L2 spill address width; never truncated) and must be
+    // PMA-cacheable main memory (TLB passthrough lookup: cacheable implies a legal address; PMP is not
+    // consulted, as in the spike model). The whole stream is drained before deciding; with no live
+    // owned slot nothing is checked (spike semantics; backing == 0 was rejected in sDec).
+    is (sDlChk) {
+      io.core.req.valid := true.B
+      io.core.req.bits.kind     := SpmKind.DL_CHK
+      io.core.req.bits.wayMask  := dlBm(c.nWays - 1, 0)
+      io.core.req.bits.preserve := true.B
+      io.core.req.bits.wayMap   := wm
+      when (io.core.req.fire) { dlBad := false.B; state := sDlChkW }
+    }
+    is (sDlChkW) {
+      io.core.resp.ready := true.B
+      when (io.core.resp.fire) {
+        val tgt = st.backing +& io.core.resp.bits.off   // xLen + 1 bits: bit xLen = wrap past 2^64
+        when (!io.core.resp.bits.live) {
+          assert(io.core.resp.bits.last, "CacheFlex SPM unit: DL_CHK beat without offset is not the last")
+          when (dlBad) { spmFaultRaise(C.SPM_FAULT_BACKING_INVALID.U, rs1) }   // zero effect
+            .otherwise { state := sDl }
+        } .elsewhen (!dlBad) {
+          // targets are 64 B aligned (page-aligned backing + slot offset), so tgt < 2^paddrBits
+          // implies the whole target is below 2^paddrBits
+          when ((tgt >> math.min(c.paddrBits, paddrBits)) =/= 0.U) { dlBad := true.B }
+            .otherwise { dlTgt := tgt(c.paddrBits - 1, 0); state := sDlTlb }
+        }
+      }
+    }
+    is (sDlTlb) {
+      io.core.tlbReq.valid := true.B
+      when (io.core.tlbReq.fire && !io.core.tlbResp.miss) {   // passthrough never misses
+        when (!io.core.tlbResp.cacheable) { dlBad := true.B }
+        state := sDlChkW
+      }
+    }
     // ---- spm_deallocate: drain (no retained bridge records in Stage A), spill / wipe, return the ways
     is (sDl) {
       io.core.req.valid := true.B
       io.core.req.bits.kind     := SpmKind.DEALLOC
       io.core.req.bits.wayMask  := dlBm(c.nWays - 1, 0)
       io.core.req.bits.preserve := dlPreserve
+      // CacheFlex (TASK-8): every spill target was proved < 2^paddrBits by the DL_CHK pass, so this
+      // truncation never changes a target; owner (default above) = spm_ctl.OWNER_ID scopes the spill
       io.core.req.bits.pa       := st.backing(c.paddrBits - 1, 0)
       io.core.req.bits.wayMap   := wm
       when (io.core.req.fire) { state := sDlW }
@@ -545,7 +615,7 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   assert(!(io.exception && !(state === sIdle || state === sResp || state === sXcpt || state === sVpu || state === sStCol)),
     "CacheFlex SPM unit: pipeline exception while a CacheFlex op is in flight (it must be the only ROB entry)")
   assert(!(io.ovi.stPkt.valid && state =/= sStCol), "CacheFlex SPM unit: unexpected spm_st packet")
-  assert(!(io.core.resp.valid && !io.core.resp.ready), "CacheFlex SPM unit: unexpected L2 sideband response")
+  assert(!(io.core.resp.valid && !io.core.resp.ready && state =/= sDlTlb), "CacheFlex SPM unit: unexpected L2 sideband response")
 }
 
 /** CacheFlex (TASK-8): SPM unit hookup in BoomCore (CF profiles only; called from core.scala). L2 sideband,
