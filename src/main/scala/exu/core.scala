@@ -276,7 +276,24 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       ("D$ release",  () => io.lsu.perf.release),
       ("ITLB miss",   () => io.ifu.perf.tlbMiss),
       ("DTLB miss",   () => io.lsu.perf.tlbMiss),
-      ("L2 TLB miss", () => io.ptw.perf.l2miss)))))
+      ("L2 TLB miss", () => io.ptw.perf.l2miss))),
+
+    // Set 3: regular LSU/LSQ events (appended so sets 0-2 keep their selector encodings).
+    // Selector (rocket Events.scala, 4 sets -> 2 set-id bits, event mask at bit 8+):
+    //   load commit 0x103, store commit 0x203, LDQ full 0x403, STQ full 0x803.
+    // "load/store commit" = a committed (arch-valid) uop that occupied an LDQ/STQ entry
+    // (uses_ldq: loads, LR, vector loads; uses_stq: stores, AMO, SC, FENCE, vector stores).
+    // The (mask & hits).orR gate adds at most 1 per cycle: exact only for retireWidth == 1.
+    // "LDQ/STQ full" = a valid dispatch-slot uop that needs the queue while it is full.
+    new freechips.rocketchip.rocket.EventSet((mask, hits) => (mask & hits).orR, Seq(
+      ("load commit",  () => (rob.io.commit.arch_valids zip rob.io.commit.uops).map {
+                               case (v, u) => v && u.uses_ldq }.reduce(_||_)),
+      ("store commit", () => (rob.io.commit.arch_valids zip rob.io.commit.uops).map {
+                               case (v, u) => v && u.uses_stq }.reduce(_||_)),
+      ("LDQ full",     () => (0 until coreWidth).map(w =>
+                               dis_valids(w) && dis_uops(w).uses_ldq && io.lsu.ldq_full(w)).reduce(_||_)),
+      ("STQ full",     () => (0 until coreWidth).map(w =>
+                               dis_valids(w) && dis_uops(w).uses_stq && io.lsu.stq_full(w)).reduce(_||_))))))
   val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls))
   csr.io.inst foreach { c => c := DontCare }
   csr.io.rocc_interrupt := io.rocc.interrupt
