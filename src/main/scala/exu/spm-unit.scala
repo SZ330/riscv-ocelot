@@ -25,8 +25,9 @@
 //  * CacheFlex (TASK-8) spm_deallocate PRESERVE: a read-only DL_CHK pass streams the logical offset of
 //    every live slot owned by spm_ctl.OWNER_ID in the returned ways; each spill target
 //    [backing + off, +64) is checked here (no 2^64 wrap, below 2^paddrBits, PMA-cacheable main memory
-//    through the bridge TLB in passthrough mode) before the DEALLOC (owner-scoped spill) is sent; any
-//    bad target -> spm_fault BACKING_INVALID with zero effect (ISA_ABI §2 "Spill target validity").
+//    through the bridge TLB in passthrough mode, PMP write permission for the executing privilege mode)
+//    before the DEALLOC (owner-scoped spill) is sent; any bad target -> spm_fault BACKING_INVALID with
+//    zero effect (ISA_ABI §2 "Spill target validity").
 // Stage A supports spans of one slot (vlenb <= 64 B, VLEN <= 512); wider VLENs are deferred.
 // Every encoding, field, fault code, cause and geometry value comes from cacheflex.contracts.
 //******************************************************************************
@@ -85,7 +86,11 @@ object SpmDecode extends DecodeConstants
   /** Rows appended to the BOOM decode table: the CacheFlex rows in CF profiles, nothing otherwise. */
   def tableFor(usingVector: Boolean, usingRoCC: Boolean)(implicit p: Parameters): Array[(BitPat, List[BitPat])] =
     if (p(CacheFlexKey).isDefined) {
-      require(usingVector && !usingRoCC, "CacheFlex needs the vector unit and a free custom-0/custom-1 space (no RoCC)")
+      require(usingVector, "CacheFlex needs the vector unit")
+      // CacheFlex (TASK-8, registry 1.6.0 ISA exclusivity): the CF decoder owns custom-0/custom-1, so a
+      // CacheFlex config must not build a RoCC accelerator (BuildRoCC empty).
+      require(C.ISA_EXCL_FORBID_ROCC_ON.toSet == Set(C.OPCODE_CUSTOM_0, C.OPCODE_CUSTOM_1))
+      require(!usingRoCC, C.ISA_EXCL_RTL_REQUIREMENT)
       table
     } else Array()
   /** Decode-time illegal-instruction term: management ops below S-mode are illegal (CF profiles only;
@@ -117,6 +122,7 @@ class SpmUnitCoreIO(val c: CacheFlexParams)(implicit p: Parameters) extends Boom
   val tlbReq    = Decoupled(new TLBReq(SpmUnit.lgMaxSize(vLen)))
   val tlbResp   = Input(new TLBResp)
   val xcptTval  = Output(Valid(UInt(xLen.W)))         // full 64-bit tval of an exception raised here
+  val pmp       = Input(Vec(nPMPs, new freechips.rocketchip.rocket.PMP)) // CacheFlex (TASK-8): spill-target PMP
 }
 
 /** SPM unit <-> OviWrapper data path for spm_ld / spm_st (OviWrapper-side orientation). */
@@ -290,6 +296,15 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   val stMask   = Reg(Vec(vlenb, Bool()))
   val dlBad    = Reg(Bool())                 // CacheFlex (TASK-8): some spill target is invalid
   val dlTgt    = Reg(UInt(c.paddrBits.W))    // spill target under the TLB PMA lookup (< 2^paddrBits)
+  // CacheFlex (TASK-8, registry 1.6.0 spill_target_checks PMP_WRITE_PERMISSION): PMP write permission of
+  // the spill target for the privilege mode EXECUTING the spm_deallocate: status.prv, never the
+  // MPRV-effective dprv (the TLB's passthrough lookup uses PRV.S for PMP, so it cannot be used here).
+  // rocket PMPChecker: unlocked entries bind only S/U, locked ones M too; no match -> allowed only in M.
+  val dlPmp = Module(new freechips.rocketchip.rocket.PMPChecker(log2Ceil(slotBytes)))
+  dlPmp.io.prv  := io.core.status.prv
+  dlPmp.io.pmp  := io.core.pmp
+  dlPmp.io.addr := dlTgt
+  dlPmp.io.size := log2Ceil(slotBytes).U
 
   def raise(cause: UInt, tval: UInt, fcode: Option[UInt]): Unit = {
     xCause  := cause
@@ -548,8 +563,9 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
     // DL_CHK streams the logical offset of each live slot owned by spm_ctl.OWNER_ID (req.owner) in the
     // returned ways (pre-dealloc WAY_MAP), then a terminator. Each target [backing + off, +64) must not
     // wrap past 2^64, must lie below 2^paddrBits (the L2 spill address width; never truncated) and must be
-    // PMA-cacheable main memory (TLB passthrough lookup: cacheable implies a legal address; PMP is not
-    // consulted, as in the spike model). The whole stream is drained before deciding; with no live
+    // PMA-cacheable main memory (TLB passthrough lookup: cacheable implies a legal address) and must pass
+    // PMP write permission for status.prv (dlPmp; spike: mmu_t::pmp_ok STORE, mode = state.prv). The
+    // whole stream is drained before deciding; with no live
     // owned slot nothing is checked (spike semantics; backing == 0 was rejected in sDec).
     is (sDlChk) {
       io.core.req.valid := true.B
@@ -578,7 +594,7 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
     is (sDlTlb) {
       io.core.tlbReq.valid := true.B
       when (io.core.tlbReq.fire && !io.core.tlbResp.miss) {   // passthrough never misses
-        when (!io.core.tlbResp.cacheable) { dlBad := true.B }
+        when (!io.core.tlbResp.cacheable || !dlPmp.io.w) { dlBad := true.B }
         state := sDlChkW
       }
     }
@@ -636,6 +652,7 @@ object SpmCoreHookup {
     l2.wayMap := cf.state.wayMap
     sio.csr := cf.state
     sio.status := core.csr.io.status
+    sio.pmp := core.csr.io.pmp   // CacheFlex (TASK-8): spill-target PMP check
     sio.vmEnabled := core.csr.io.ptbr.mode =/= 0.U && core.csr.io.status.dprv <= PRV.S.U
     cf.setFault  := sio.setFault
     cf.setWayMap := sio.setWayMap

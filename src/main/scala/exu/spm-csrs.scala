@@ -23,7 +23,7 @@
 //   io.cf.get (CF only):
 //     .cfgWrite             Flipped(Valid(SpmCfgWrite{sel, data})): spm_config, applied with exactly
 //                           the csrw logic of the CSR selected by SPM_CONFIG_SEL_* (incl. WAY_MAP
-//                           WARL); the unit must raise illegal-instruction for unknown selectors
+//                           WARL set-only); the unit must raise illegal-instruction for unknown selectors
 //                           itself and never assert this then
 //     .setFault             Flipped(Valid(UInt(SPM_CTL_FAULT_WIDTH))): latch spm_ctl.FAULT (spm_fault)
 //     .setWayMap            Flipped(Valid(UInt(nWays))): spm_allocate/spm_deallocate WAY_MAP update
@@ -264,11 +264,20 @@ class SpmCsrs(val decls: Seq[ExtCSR])(implicit p: Parameters) extends BoomModule
       if (rw(C.SPM_CTL_FAULT_ACCESS))      { fault    := fld(ctl_wd, C.SPM_CTL_FAULT_LSB, C.SPM_CTL_FAULT_WIDTH) }
       if (rw(C.SPM_CTL_OWNER_ID_ACCESS))   { owner    := fld(ctl_wd, C.SPM_CTL_OWNER_ID_LSB, C.SPM_CTL_OWNER_ID_WIDTH) }
       if (rw(C.SPM_CTL_WAY_MAP_ACCESS)) {
-        // csrs.spm_ctl.WAY_MAP: WARL, an illegal value (a way >= nWays, or more than
-        // maxSpmWays(nWays) ways) leaves the field unchanged. 0 (no SPM ways) is legal.
+        // CacheFlex (TASK-8, registry 1.6.0): csrs.spm_ctl.WAY_MAP is WARL SET-ONLY
+        // (CacheFlexConsts.wayMapDirectWrite, ISA_ABI §2 "WAY_MAP updates"): only new = w & ~WAY_MAP counts;
+        // new == 0 -> unchanged; else new is checked exactly like an spm_allocate bitmap (no bit >= nWays,
+        // popcount(WAY_MAP | new) in [L2_MIN_SPM_WAYS, maxSpmWays]) and WAY_MAP |= new on pass, unchanged
+        // on fail. Bits that would clear are ignored; never a trap or FAULT code (csrw and spm_config alike).
+        // Ways leave SPM mode only through spm_deallocate.
+        require(C.SPM_CTL_WAY_MAP_WRITE_RULE == "WARL_SET_ONLY", "CacheFlex: unknown spm_ctl.WAY_MAP write rule")
         val wm = fld(ctl_wd, C.SPM_CTL_WAY_MAP_LSB, C.SPM_CTL_WAY_MAP_WIDTH)
-        val inRange = if (nWays < C.SPM_CTL_WAY_MAP_WIDTH) wm(C.SPM_CTL_WAY_MAP_WIDTH - 1, nWays) === 0.U else true.B
-        when (inRange && PopCount(wm) <= maxWays.U) { wayMap := wm(nWays - 1, 0) }
+        val newBits = wm & ~wayMap.pad(C.SPM_CTL_WAY_MAP_WIDTH)
+        val inRange = if (nWays < C.SPM_CTL_WAY_MAP_WIDTH) newBits(C.SPM_CTL_WAY_MAP_WIDTH - 1, nWays) === 0.U else true.B
+        val total = PopCount(wayMap | newBits(nWays - 1, 0))
+        when (newBits =/= 0.U && inRange && total >= C.L2_MIN_SPM_WAYS.U && total <= maxWays.U) {
+          wayMap := wayMap | newBits(nWays - 1, 0)
+        }
       }
     }
     val (base_wen, base_wd) = wr(C.CSR_SPM_BASE)
