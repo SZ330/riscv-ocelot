@@ -689,7 +689,12 @@ object SpmCoreHookup {
     // BL CSRFile's sextTo on read, and give SPM-unit exceptions their full tval
     core.csr.io.tval := Mux(core.tval_valid,
       RegNext(Sext(core.encodeVirtualAddress(core.rob.io.com_xcpt.bits.badvaddr, core.rob.io.com_xcpt.bits.badvaddr), core.xLen)), 0.U)
-    when (core.tval_valid && spm_tval_v) { core.csr.io.tval := spm_tval }
+    // full XLEN only for spm_fault (cause 24, ISA_ABI_SPEC.md §4); the SPM unit's regular-side faults
+    // (bridge misaligned / page / access) use the same folded encoding as every other BL trap (HW-001..005)
+    when (core.tval_valid && spm_tval_v) {
+      core.csr.io.tval := Mux(core.csr.io.cause === C.CAUSE_SPM_FAULT.U, spm_tval,
+        Sext(core.encodeVirtualAddress(spm_tval, spm_tval), core.xLen))
+    }
 
   }
 }
