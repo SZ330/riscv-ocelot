@@ -123,6 +123,7 @@ class SpmUnitCoreIO(val c: CacheFlexParams)(implicit p: Parameters) extends Boom
   val tlbResp   = Input(new TLBResp)
   val xcptTval  = Output(Valid(UInt(xLen.W)))         // full 64-bit tval of an exception raised here
   val pmp       = Input(Vec(nPMPs, new freechips.rocketchip.rocket.PMP)) // CacheFlex (TASK-8): spill-target PMP
+  val dlPending = Output(Bool())                      // CacheFlex (TASK-22): spm_deallocate DL_CHK / DEALLOC sweep pending
 }
 
 /** SPM unit <-> OviWrapper data path for spm_ld / spm_st (OviWrapper-side orientation). */
@@ -336,6 +337,8 @@ class SpmUnit(val c: CacheFlexParams)(implicit p: Parameters) extends BoomModule
   io.core.cfgWrite.bits.sel  := rs1(SpmCsrs.cfgSelBits - 1, 0)
   io.core.cfgWrite.bits.data := r.rs2_data
   io.core.wbBusErr := false.B
+  // CacheFlex (TASK-22): the L2 sweep of this spm_deallocate is in flight (the L2 progress pulse counts only then)
+  io.core.dlPending := state === sDlChk || state === sDlChkW || state === sDlTlb || state === sDl || state === sDlW
   // fold va[63:vaddrBits] into bit vaddrBits like the scalar AGU (non-canonical stays non-canonical)
   val vaSign = Mux(va(vaddrBits - 1), ~va(xLen - 1, vaddrBits) === 0.U, va(xLen - 1, vaddrBits) =/= 0.U)
   io.core.tlbReq.valid := false.B
@@ -676,6 +679,14 @@ object SpmCoreHookup {
     ev.convClean := l2.convClean
     ev.convDirty := l2.convDirty
     ev.wbBusErr  := sio.wbBusErr
+
+    // CacheFlex (TASK-22): a 7-way PRESERVE spm_deallocate sits at the ROB head for ~10^5 cycles (DL_CHK +
+    // DEALLOC sweeps of all 1024 sets, one coherent spill Put per live slot), far beyond BoomCore's
+    // sim-only 2^hangBit no-commit watchdog. While its sweep is pending, every set the L2 completes
+    // (SpmL2Port.progress) counts as forward progress and restarts the idle count; a stalled sweep sends no
+    // pulse, so the watchdog still fires 2^hangBit cycles after the last completed set. CF only (this
+    // hookup is not elaborated in BL), so BoomCore and the BL FIRRTL are unchanged.
+    when (l2.progress && sio.dlPending) { core.idle_cycles := 0.U }
 
     val spm_tval   = Reg(UInt(core.xLen.W))
     val spm_tval_v = RegInit(false.B)
