@@ -588,7 +588,10 @@ class SpmUnit(val c: CacheFlexHwParams)(implicit p: Parameters) extends BoomModu
     is (sDlTlb) {
       io.core.tlbReq.valid := true.B
       when (io.core.tlbReq.fire && !io.core.tlbResp.miss) {   // passthrough never misses
-        when (!io.core.tlbResp.cacheable || !dlPmp.io.w) { dlBad := true.B }
+        // BACKING_INVALID unless every target is PMP-writable, PMA-cacheable and PMA-writable main memory
+        // (ISA_ABI section 2, deallocation). tlbResp.ae.st is the TLB's store access-exception term for this
+        // address (PMA write permission and PMP), independent of the request command.
+        when (!io.core.tlbResp.cacheable || io.core.tlbResp.ae.st || !dlPmp.io.w) { dlBad := true.B }
         state := sDlChkW
       }
     }
