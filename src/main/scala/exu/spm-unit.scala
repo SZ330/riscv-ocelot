@@ -365,9 +365,13 @@ class SpmUnit(val c: CacheFlexHwParams)(implicit p: Parameters) extends BoomModu
   io.core.tlbReq.bits.passthrough := false.B
   io.core.tlbReq.bits.size := log2Ceil(P.BRIDGE_BYTES).U
   io.core.tlbReq.bits.cmd  := Mux(isCp, M_XRD, M_XWR)
-  when (state === sDlTlb) {   // spill target = physical address, PMA lookup only
+  when (state === sDlTlb) {   // spill target = physical address: PMA (+ PMP) lookup, no translation
     io.core.tlbReq.bits.vaddr := dlTgt
-    io.core.tlbReq.bits.passthrough := true.B
+    // Passthrough makes the TLB check PMP at S privilege (rocket TLB mpu_priv). Without translation the
+    // request is already physical, so skip passthrough and let the TLB check PMA write permission and PMP
+    // at the executing privilege (e.g. M-mode with no PMP entries). With translation on, dprv is S, which
+    // is exactly what passthrough checks.
+    io.core.tlbReq.bits.passthrough := io.core.vmEnabled
     io.core.tlbReq.bits.size := log2Ceil(slotBytes).U
     io.core.tlbReq.bits.cmd  := M_XWR
   }
