@@ -154,7 +154,8 @@ class MicroOp(implicit p: Parameters) extends BoomBundle
 
   // Is it possible for this uop to misspeculate, preventing the commit of subsequent uops?
   def unsafe           = (uses_ldq && !is_vec) || ((uses_stq && !is_vec) && !is_fence) || is_br || is_jalr ||
-                         is_vec // vector ops stay unsafe until the VPU completes them (they may raise exceptions)
+                         is_vec || // vector ops stay unsafe until the VPU completes them (they may raise exceptions)
+                         uopc === 115.U // uopCFX: CacheFlex ops stay unsafe until written back (precise spm_fault)
 
   def fu_code_is(_fu: UInt) = (fu_code & _fu) =/= 0.U
 }

@@ -450,6 +450,7 @@ class BoomIOMSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends BoomM
   io.resp.valid     := (state === s_resp) && send_resp
   io.resp.bits.uop  := req.uop
   io.resp.bits.data := loadgen.data
+  io.resp.bits.is_hella := req.is_hella   // CacheFlex: uncached HellaCache loads (SPM aperture) must return to the hella port
 
   when (io.req.fire) {
     req   := io.req.bits

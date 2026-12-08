@@ -542,6 +542,24 @@ object VDecode extends DecodeConstants with VectorInstructions
 //scalastyle:on
 
 /**
+ * CacheFlex decode (encodings generated from contracts/interface_registry.json)
+ *  spm_ld / spm_st are vector unit-stride memory ops (rewritten to vle/vse by the OviWrapper);
+ *  the scalar ops are unique uops executed by the CacheFlex unit next to the CSR unit.
+ */
+object CacheFlexDecode extends DecodeConstants
+{
+  import cacheflex.CacheFlexParams._
+  val table: Array[(BitPat, List[BitPat])] = Array(
+  SPM_LD         ->List(Y, N, X, uopVEC,  IQT_VEC, FU_VEC, RT_VEC, RT_FIX, RT_X,   N, IS_X, Y, N, N, N, N, M_XRD, 0.U, N, N, N, N, N, CSR.N, Y),
+  SPM_ST         ->List(Y, N, X, uopVEC,  IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_X,   N, IS_X, N, Y, N, N, N, M_XWR, 0.U, N, N, N, N, N, CSR.N, Y),
+  SPM_CONFIG     ->List(Y, N, X, uopCFX,  IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, Y, N, CSR.N, N),
+  SPM_ALLOCATE   ->List(Y, N, X, uopCFX,  IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, Y, N, CSR.N, N),
+  SPM_DEALLOCATE ->List(Y, N, X, uopCFX,  IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, Y, N, CSR.N, N),
+  SPM_CP         ->List(Y, N, X, uopCFX,  IQT_INT, FU_CSR, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, Y, N, CSR.N, N),
+  SPM_WB         ->List(Y, N, X, uopCFX,  IQT_INT, FU_CSR, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, Y, N, CSR.N, N))
+}
+
+/**
  * RoCC initial decode
  */
 object RoCCDecode extends DecodeConstants
@@ -622,6 +640,10 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   if (usingRoCC) decode_table ++= RoCCDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
   if (usingVector) decode_table ++= VDecode.table
+  val cacheflexEnabled = p(freechips.rocketchip.rocket.CacheFlexCSRsKey)
+  require(!(cacheflexEnabled && usingRoCC), "CacheFlex reuses custom-0/1; RoCC must be disabled")
+  require(!cacheflexEnabled || usingVector, "CacheFlex spm_ld/spm_st need the Ocelot vector unit")
+  if (cacheflexEnabled) decode_table ++= CacheFlexDecode.table
 
   val inst = uop.inst
 
@@ -637,7 +659,12 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   val cs_legal = cs.legal
 //   dontTouch(cs_legal)
 
+  // CacheFlex: management ops are S/M-only; masked spm_ld with vd == v0 is illegal
+  val cf_inst_priv = (if (cacheflexEnabled) cs.uopc === uopCFX && inst(6, 0) === cacheflex.CacheFlexParams.SPM_CONFIG_OPCODE.U else false.B)
+  val cf_ld_vm0_v0 = (if (cacheflexEnabled) inst === cacheflex.CacheFlexParams.SPM_LD && !inst(25) && inst(11, 7) === 0.U else false.B)
   val id_illegal_insn = !cs_legal ||
+    cf_inst_priv && io.status.prv === freechips.rocketchip.rocket.PRV.U.U ||
+    cf_ld_vm0_v0 ||
     cs.fp_val && io.csr_decode.fp_illegal || // TODO check for illegal rm mode: (io.fpu.illegal_rm)
     cs.rocc && io.csr_decode.rocc_illegal ||
     cs.is_vec && io.csr_decode.vector_illegal ||

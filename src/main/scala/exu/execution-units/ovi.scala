@@ -191,6 +191,10 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+
+  // CacheFlex spm_ld/spm_st legality snapshot (from the CacheFlex unit) and fault-code report
+  val cf_ctl   = Input(new CacheFlexVecCtl)
+  val cf_fault = Output(Valid(UInt(8.W)))
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -241,6 +245,8 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   ovi_wrapper.io.vstart  <> io.core.vstart
 
   ovi_wrapper.io.vGenIO <> io.core.vGenIO
+  ovi_wrapper.io.cf_ctl := io.core.cf_ctl
+  io.core.cf_fault := ovi_wrapper.io.cf_fault
 
   ovi_wrapper.io.core.rob_pnr_idx  := io.core.rob_pnr_idx
   ovi_wrapper.io.core.rob_head_idx := io.core.rob_head_idx

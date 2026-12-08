@@ -122,6 +122,9 @@ abstract class ExecutionUnit(
     // only used by the rocc unit
     val rocc = if (hasRocc) new RoCCShimCoreIO else null
 
+    // CacheFlex scalar ops are handed to the core's CacheFlex unit by the CSR exe unit
+    val cfx_req = if (hasCSR) Output(Valid(new FuncUnitReq(dataWidth))) else null
+
     // only used by the branch unit
     val brinfo     = if (hasAlu) Output(new BrResolutionInfo()) else null
     val get_ftq_pc = if (hasJmpUnit) Flipped(new GetPCFromFtqIO()) else null
@@ -279,7 +282,7 @@ class ALUExeUnit(
       io.req.valid &&
       (io.req.bits.uop.fu_code === FU_ALU ||
        io.req.bits.uop.fu_code === FU_JMP ||
-      (io.req.bits.uop.fu_code === FU_CSR && io.req.bits.uop.uopc =/= uopROCC)))
+      (io.req.bits.uop.fu_code === FU_CSR && io.req.bits.uop.uopc =/= uopROCC && io.req.bits.uop.uopc =/= uopCFX)))
     //ROCC Rocc Commands are taken by the RoCC unit
 
     alu.io.req.bits.uop      := io.req.bits.uop
@@ -301,6 +304,11 @@ class ALUExeUnit(
     if (hasJmpUnit) {
       alu.io.get_ftq_pc <> io.get_ftq_pc
     }
+  }
+
+  if (hasCSR) {
+    io.cfx_req.valid := io.req.valid && io.req.bits.uop.uopc === uopCFX
+    io.cfx_req.bits  := io.req.bits
   }
 
   var rocc: RoCCShim = null

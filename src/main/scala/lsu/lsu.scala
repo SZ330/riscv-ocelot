@@ -235,6 +235,7 @@ class LSUCoreIO(implicit p: Parameters) extends BoomBundle()(p)
   val exception    = Input(Bool())
 
   val fencei_rdy  = Output(Bool())
+  val vec_mem_idle = Output(Bool()) // CacheFlex: no vector load/store element still queued in the LSU
 
   val lxcpt       = Output(Valid(new Exception))
 
@@ -659,6 +660,7 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
 
   io.dmem.force_order   := io.core.fence_dmem
   io.core.fencei_rdy    := !stq_nonempty && io.dmem.ordered
+  io.core.vec_mem_idle  := !dsq.map(_.valid).reduce(_||_) && !dlq.map(_.valid).reduce(_||_)
 
 
   val dsq_full = WireInit(false.B)

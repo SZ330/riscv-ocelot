@@ -224,6 +224,13 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
     core.io.rocc.interrupt := outer.roccs.map(_.module.io.interrupt).reduce(_||_)
   }
 
+  // CacheFlex unit memory port (coherent regular-memory and SPM-aperture accesses through the L1D)
+  core.io.cfx_mem.foreach { m =>
+    val dcIF = Module(new SimpleHellaCacheIF()(outer.p))
+    dcIF.io.requestor <> m
+    hellaCachePorts += dcIF.io.cache
+  }
+
   // PTW
   val ptw  = Module(new PTW(ptwPorts.length)(outer.dcache.node.edges.out(0), outer.p))
   core.io.ptw <> ptw.io.dpath
