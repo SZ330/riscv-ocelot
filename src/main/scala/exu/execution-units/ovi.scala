@@ -37,7 +37,9 @@ class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
   // in the VPU. so i will send just these non-speculatively..
   val deq_is_load_store = (
     (io.deq.bits.uop.inst(6,0) === 7.U) ||
-    (io.deq.bits.uop.inst(6,0) === 39.U)
+    (io.deq.bits.uop.inst(6,0) === 39.U) ||
+    // CacheFlex instructions have side effects (L2 conversion / SPM / memory): non-speculative only
+    (usingCacheFlex.B && CacheFlexDecode.isCacheFlex(io.deq.bits.uop.inst))
   )
   // for some reason same-cycle kills dont work on VPU
   val kill_on_deq = (is_killed(io.deq.bits.uop))
@@ -191,6 +193,8 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+
+  val cf = if (usingCacheFlex) Some(new boom.cacheflex.CacheFlexCoreIO) else None
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -289,19 +293,53 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   // vset* writes vl/vtype in the CSRFile as soon as it fires, so hold it until it is the non-speculative ROB head
   val config_block = req_queue_uopc_is_config && req_queue.io.deq.bits.uop.rob_idx =/= io.core.rob_head_idx
 
-  when(req_queue_uopc_is_vec && !vstart_block && !ff_busy) {
-    ovi_wrapper.io.req   <> req_queue.io.deq
+  // ---------------------------------------------------------------- CacheFlex
+  val cfu = if (usingCacheFlex) Some(Module(new boom.cacheflex.CacheFlexUnit)) else None
+  val deq_is_cf = usingCacheFlex.B && CacheFlexDecode.isCacheFlex(deq_inst)
+  // the unit serializes: nothing younger leaves the queue while it works (keeps VPU program order)
+  val cf_busy = cfu.map(_.io.core.busy).getOrElse(false.B)
+  cfu.foreach { u =>
+    u.io.req.valid := false.B
+    u.io.req.bits  := req_queue.io.deq.bits
+    u.io.vconfig   := io.core.vconfig
+    u.io.core <> io.core.cf.get
+    u.io.vreq.ready := false.B
+    u.io.resp.ready := false.B
+  }
+
+  when (cf_busy) {
+    // forwarded spm_ld / spm_st (rewritten as vle/vse on the SPM window) go to the VPU in program order
+    cfu.foreach { u => when (u.io.vreq.valid) { ovi_wrapper.io.req <> u.io.vreq } }
+  } .elsewhen(req_queue_uopc_is_vec && !vstart_block && !ff_busy) {
+    when (deq_is_cf) {
+      cfu.foreach { u => u.io.req <> req_queue.io.deq }
+    } .otherwise {
+      ovi_wrapper.io.req   <> req_queue.io.deq
+    }
   }.elsewhen(req_queue_uopc_is_config && !config_block && !ovi_wrapper.io.resp.valid && !ff_busy) {
     vec_config_unit.io.req <> req_queue.io.deq
   }
 
+  val cf_resp_valid = cfu.map(_.io.resp.valid).getOrElse(false.B)
   when(ovi_wrapper.io.resp.valid) {
     io.resp <> ovi_wrapper.io.resp
     vec_config_unit.io.resp.nodeq()
-  }.otherwise {
+  }.elsewhen(vec_config_unit.io.resp.valid || !cf_resp_valid) {
     io.resp <> vec_config_unit.io.resp
     ovi_wrapper.io.resp.nodeq()
+  }.otherwise {
+    ovi_wrapper.io.resp.nodeq()
+    vec_config_unit.io.resp.nodeq()
+    cfu.foreach { u =>
+      io.resp.valid := u.io.resp.valid
+      io.resp.bits  := u.io.resp.bits
+      io.resp.bits.uop.dst_rtype := Mux(u.io.resp.bits.uop.dst_rtype === RT_VEC, RT_X, u.io.resp.bits.uop.dst_rtype)
+      io.resp.bits.uop.uses_stq  := false.B // like the OVI path: the ROB acknowledges a (faulting) vector store
+    }
   }
+  // the vector FU is pipelined (no back-pressure): a CacheFlex completion is a one-cycle pulse that is
+  // accepted whenever the OVI and vset responses leave the write-back port free this cycle
+  cfu.foreach { u => u.io.resp.ready := !ovi_wrapper.io.resp.valid && !vec_config_unit.io.resp.valid }
 
   // vstart is reset by the core when a non-trapping vector instruction commits (reset_vstart is unused now)
 
@@ -310,6 +348,13 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   io.core.set_vxsat := ovi_wrapper.io.set_vxsat
   io.core.set_vl_ff       := ovi_wrapper.io.set_vl_ff
   io.core.xcpt            := ovi_wrapper.io.xcpt
+  cfu.foreach { u =>
+    when (u.io.resp.fire && u.io.xcpt.valid) {
+      io.core.xcpt.valid := true.B
+      io.core.xcpt.bits  := u.io.xcpt.bits
+      io.core.xcpt.bits.uop := io.resp.bits.uop
+    }
+  }
   io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
   io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
 }

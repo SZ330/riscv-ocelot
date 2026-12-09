@@ -121,6 +121,21 @@ class WithVector(coreWidth: Int = 1, vLen: Int = 256) extends Config((site, here
 })
 
 /**
+ * CacheFlex: decode/execute the 7 CacheFlex instructions and expose the SPM CSRs (needs the vector unit
+ * and an InclusiveCache L2 built with cacheflex = true).
+ */
+class WithCacheFlex(memBase: BigInt = BigInt("80000000", 16), memSize: BigInt = BigInt("10000000", 16))
+  extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams =>
+      require(tp.tileParams.core.enableVector, "WithCacheFlex requires WithVector")
+      tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
+        enableCacheFlex = true, cacheFlexMemBase = memBase, cacheFlexMemSize = memSize)))
+    case other => other
+  }
+})
+
+/**
  * 1-wide BOOM.
  */
 class WithNSmallBooms(n: Int = 1, overrideIdOffset: Option[Int] = None) extends Config(

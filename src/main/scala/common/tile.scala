@@ -139,6 +139,11 @@ class BoomTile private(
 
   require(tileParams.dcache.get.rowBits == tileParams.icache.get.rowBits)
 
+  // CacheFlex: TileLink client of the CacheFlex unit (L2 control registers + 64 B coherent bridges)
+  val cacheFlexNode = if (!boomParams.core.enableCacheFlex) None else Some(TLClientNode(Seq(TLMasterPortParameters.v1(
+    clients = Seq(TLMasterParameters.v1(name = s"cacheflex_${staticIdForMetadataUseOnly}", sourceId = IdRange(0, 1)))))))
+  cacheFlexNode.foreach { n => tlMasterXbar.node := n }
+
   // ROCC
   val roccs = p(BuildRoCC).map(_(p))
   roccs.map(_.atlNode).foreach { atl => tlMasterXbar.node :=* atl }
@@ -227,6 +232,18 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
   // PTW
   val ptw  = Module(new PTW(ptwPorts.length)(outer.dcache.node.edges.out(0), outer.p))
   core.io.ptw <> ptw.io.dpath
+
+  // CacheFlex TileLink adapter
+  outer.cacheFlexNode.foreach { n =>
+    val (tl, edge) = n.out(0)
+    val ad = Module(new boom.cacheflex.CacheFlexTLAdapter(edge)(outer.p))
+    ad.io.cf <> core.io.cfmem.get
+    tl.a <> ad.io.a
+    ad.io.d <> tl.d
+    tl.b.ready := true.B
+    tl.c.valid := false.B
+    tl.e.valid := false.B
+  }
   ptw.io.requestor <> ptwPorts.toSeq
   ptw.io.mem +=: hellaCachePorts
 

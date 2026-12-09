@@ -100,6 +100,11 @@ case class BoomCoreParams(
   enableVector: Boolean = false,
   setvLen: Int = 128,
   setvMemDataBits: Int = 64,
+  /* CacheFlex: L2-way scratchpad ISA (7 custom instructions + CSRs 0x5C0..0x5CB) */
+  enableCacheFlex: Boolean = false,
+  /* physical range spm_deallocate(preserve) may spill into (main memory) */
+  cacheFlexMemBase: BigInt = BigInt("80000000", 16),
+  cacheFlexMemSize: BigInt = BigInt("10000000", 16),
 
   /* debug stuff */
   enableCommitLogPrintf: Boolean = false,
@@ -162,6 +167,7 @@ class BoomCustomCSRs(implicit p: Parameters) extends freechips.rocketchip.tile.C
 trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
 {
   val boomParams: BoomCoreParams = tileParams.core.asInstanceOf[BoomCoreParams]
+  val usingCacheFlex: Boolean = boomParams.enableCacheFlex
 
   //************************************
   // Superscalar Widths

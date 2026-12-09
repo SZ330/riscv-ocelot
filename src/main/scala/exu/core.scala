@@ -62,6 +62,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
     val trace = Output(Vec(coreParams.retireWidth, new TracedInstruction))
     val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W)
+    // CacheFlex: TileLink requests of the CacheFlex unit (L2 control registers, 64 B bridges)
+    val cfmem = if (usingCacheFlex) Some(new boom.cacheflex.CacheFlexMemIO) else None
   }
   //**********************************
   // construct all of the modules
@@ -277,7 +279,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       ("ITLB miss",   () => io.ifu.perf.tlbMiss),
       ("DTLB miss",   () => io.lsu.perf.tlbMiss),
       ("L2 TLB miss", () => io.ptw.perf.l2miss)))))
-  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls))
+  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls,
+    if (usingCacheFlex) boom.cacheflex.CacheFlexCSRs.ext else Nil,
+    if (usingCacheFlex) Seq(boom.cacheflex.CacheFlexParams.SPM_FAULT_CAUSE) else Nil))
   csr.io.inst foreach { c => c := DontCare }
   csr.io.rocc_interrupt := io.rocc.interrupt
 
@@ -293,6 +297,24 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     vec_exe_unit.io.ovi.vxrm := csr.io.vector.get.vxrm
     vec_exe_unit.io.ovi.vstart := csr.io.vector.get.vstart
     io.lsu.VGen <> vec_exe_unit.io.ovi.vGenIO 
+  }
+
+  // ---------------------------------------------------------------- CacheFlex
+  val cf_busy = WireDefault(false.B)
+  val cf_tval = WireDefault(0.U(64.W))
+  if (usingCacheFlex) {
+    val cf = vec_exe_unit.io.ovi.cf.get
+    (csr.io.extCSRs zip cf.csr).foreach { case (c, u) => c <> u }
+    io.cfmem.get <> cf.mem
+    cf_busy := cf.busy
+    cf_tval := cf.tval
+    // retired spm_ld / spm_st / spm_cp / spm_wb (commit: never squashed or faulting instructions)
+    def retired(f3: Int): UInt = PopCount((rob.io.commit.arch_valids zip rob.io.commit.uops).map { case (v, u) =>
+      v && u.inst(6, 0) === boom.cacheflex.CacheFlexParams.OPC_SPM_LD.U && u.inst(14, 12) === f3.U })
+    cf.retire_ld := retired(boom.cacheflex.CacheFlexParams.F3_SPM_LD)
+    cf.retire_st := retired(boom.cacheflex.CacheFlexParams.F3_SPM_ST)
+    cf.retire_cp := retired(boom.cacheflex.CacheFlexParams.F3_SPM_CP)
+    cf.retire_wb := retired(boom.cacheflex.CacheFlexParams.F3_SPM_WB)
   }
 
   //****************************************
@@ -1080,8 +1102,10 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       Causes.store_page_fault.U,
       Causes.fetch_page_fault.U)
 
-  csr.io.tval := Mux(tval_valid,
-    RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)), 0.U)
+  // CacheFlex spm_fault: full-XLEN tval (the offending operand) from the CacheFlex unit
+  val cf_fault = usingCacheFlex.B && csr.io.exception && csr.io.cause === boom.cacheflex.CacheFlexParams.SPM_FAULT_CAUSE.U
+  csr.io.tval := Mux(cf_fault, cf_tval, Mux(tval_valid,
+    RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)), 0.U))
 
   // TODO move this function to some central location (since this is used elsewhere).
   def encodeVirtualAddress(a0: UInt, ea: UInt) =
@@ -1473,6 +1497,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   when (rob.io.commit.valids.asUInt.orR ||
         csr.io.csr_stall ||
         io.rocc.busy ||
+        cf_busy || // CacheFlex dealloc sweeps / conversions are non-interruptible but bounded
+
         reset.asBool) {
     idle_cycles := 0.U
   }

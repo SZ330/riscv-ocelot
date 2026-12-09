@@ -380,6 +380,12 @@ class Rob(
 //                  "FP instruction writing back exc bits is overriding an existing exception.")
     }
 
+    for (i <- 0 until numWakeupPorts) {
+      when (io.wb_resps(i).valid && io.wb_resps(i).bits.uop.is_vec) {
+        printf("ROBDBG: wb port %d rob=%d inst=%x\n", i.U, io.wb_resps(i).bits.uop.rob_idx, io.wb_resps(i).bits.uop.inst)
+      }
+    }
+
     // Stores have a separate method to clear busy bits
     for (clr_rob_idx <- io.lsu_clr_bsy) {
       when (clr_rob_idx.valid && MatchBank(GetBankIdx(clr_rob_idx.bits))) {
@@ -430,6 +436,11 @@ class Rob(
 
     // Can this instruction commit? (the check for exceptions/rob_state happens later).
     can_commit(w) := rob_val(rob_head) && !(rob_bsy(rob_head)) && !io.csr_stall
+    val dbg_cnt = RegInit(0.U(16.W))
+    dbg_cnt := dbg_cnt + 1.U
+    when (dbg_cnt(9, 0) === 0.U) {
+      printf("ROBDBG: head=%d val=%d bsy=%d state=%d csr_stall=%d exc=%d uop=%x\n", rob_head, rob_val(rob_head), rob_bsy(rob_head), rob_state, io.csr_stall, rob_exception(rob_head), rob_uop(rob_head).inst)
+    }
 
 
     // use the same "com_uop" for both rollback AND commit

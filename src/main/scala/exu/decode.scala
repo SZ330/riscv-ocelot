@@ -591,6 +591,31 @@ object RoCCDecode extends DecodeConstants
 
 
 /**
+ * CacheFlex decode (encodings from contracts/interface_registry.json via boom.cacheflex.CacheFlexParams).
+ * All seven go to the vector issue queue and the OVI wrapper, where the CacheFlex unit executes them.
+ * spm_ld / spm_st decode exactly like unit-stride vector loads / stores (LSU ldq/stq bookkeeping);
+ * the management and bridge instructions are unique + flush-on-commit (serialized, non-speculative).
+ */
+object CacheFlexDecode extends DecodeConstants
+{
+  import boom.cacheflex.{CacheFlexParams => CFP}
+  val table: Array[(BitPat, List[BitPat])] = Array(
+  CFP.SPM_LD         -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_VEC, RT_FIX, RT_X  , N, IS_X, Y, N, N, N, N, M_XRD, 0.U, N, N, N, N, N, CSR.N, Y),
+  CFP.SPM_ST         -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_X  , RT_FIX, RT_X  , N, IS_X, N, Y, N, N, N, M_XWR, 0.U, N, N, N, N, N, CSR.N, Y),
+  CFP.SPM_CP         -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_X  , RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X  , 0.U, N, N, N, Y, Y, CSR.N, Y),
+  CFP.SPM_WB         -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_X  , RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X  , 0.U, N, N, N, Y, Y, CSR.N, Y),
+  CFP.SPM_CONFIG     -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X  , 0.U, N, N, N, Y, Y, CSR.N, Y),
+  CFP.SPM_ALLOCATE   -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_X  , N, IS_X, N, N, N, N, N, M_X  , 0.U, N, N, N, Y, Y, CSR.N, Y),
+  CFP.SPM_DEALLOCATE -> List(Y, N, X, uopVEC, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_X  , N, IS_X, N, N, N, N, N, M_X  , 0.U, N, N, N, Y, Y, CSR.N, Y))
+
+  /** management instructions (S/M only) */
+  def isPrivileged(inst: UInt): Bool =
+    inst(6, 0) === CFP.OPC_SPM_CONFIG.U(7.W) // custom-1 (spm_config / spm_allocate / spm_deallocate)
+  def isCacheFlex(inst: UInt): Bool =
+    inst(6, 0) === CFP.OPC_SPM_LD.U(7.W) || inst(6, 0) === CFP.OPC_SPM_CONFIG.U(7.W)
+}
+
+/**
  * IO bundle for the Decode unit
  */
 class DecodeUnitIo(implicit p: Parameters) extends BoomBundle
@@ -622,6 +647,7 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   if (usingRoCC) decode_table ++= RoCCDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
   if (usingVector) decode_table ++= VDecode.table
+  if (usingCacheFlex) decode_table ++= CacheFlexDecode.table
 
   val inst = uop.inst
 
@@ -644,7 +670,9 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
     cs.is_amo && !io.status.isa('a'-'a')  ||
     (cs.fp_val && !cs.fp_single) && !io.status.isa('d'-'a') ||
     csr_en && (io.csr_decode.read_illegal || !csr_ren && io.csr_decode.write_illegal) ||
-    ((sfence || system_insn) && io.csr_decode.system_illegal)
+    ((sfence || system_insn) && io.csr_decode.system_illegal) ||
+    // CacheFlex management instructions are S/M-mode only
+    (usingCacheFlex.B && cs_legal && CacheFlexDecode.isPrivileged(inst) && io.status.prv === freechips.rocketchip.rocket.PRV.U.U)
 
 //     cs.div && !csr.io.status.isa('m'-'a') || TODO check for illegal div instructions
 
