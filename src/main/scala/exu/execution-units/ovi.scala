@@ -37,7 +37,8 @@ class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
   // in the VPU. so i will send just these non-speculatively..
   val deq_is_load_store = (
     (io.deq.bits.uop.inst(6,0) === 7.U) ||
-    (io.deq.bits.uop.inst(6,0) === 39.U)
+    (io.deq.bits.uop.inst(6,0) === 39.U) ||
+    io.deq.bits.uop.is_cf // CacheFlex: never issued speculatively
   )
   // for some reason same-cycle kills dont work on VPU
   val kill_on_deq = (is_killed(io.deq.bits.uop))
@@ -191,6 +192,9 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+
+  // CacheFlex (only with CacheFlexKey)
+  val cf = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(_ => new CacheFlexCoreIO)
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -219,6 +223,7 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   req_queue.io.exception    := io.core.exception
 
   val req_queue_uopc_is_vec    = ((req_queue.io.deq.bits.uop.uopc === uopVEC)      )
+  val req_queue_uopc_is_cf     = ((req_queue.io.deq.bits.uop.uopc === uopCF)      )
   val req_queue_uopc_is_config = ((req_queue.io.deq.bits.uop.uopc === uopVSETVL)  ||
                                   (req_queue.io.deq.bits.uop.uopc === uopVSETVLI) ||
                                   (req_queue.io.deq.bits.uop.uopc === uopVSETIVLI) )
@@ -234,6 +239,33 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   ////////////////////////////////////////////////////////////////
 
   val ovi_wrapper = Module(new OviWrapper())
+
+  // CacheFlex scalar unit (spm_config/allocate/deallocate/cp/wb); spm_ld/spm_st go through the OviWrapper
+  val cf_unit = io.core.cf.map { cfio =>
+    val u = Module(new CacheFlexUnit())
+    u.io.csr <> cfio.csr
+    cfio.mem <> u.io.mem
+    cfio.busy := u.io.busy || ovi_wrapper.io.cf.get.busy
+    // full tval of the latest spm_fault (scalar unit or spm_ld/spm_st), consumed by the CSR file at ROB commit
+    val lastTval = RegInit(0.U(64.W))
+    when (ovi_wrapper.io.cf.get.fault.valid) { lastTval := ovi_wrapper.io.cf.get.fault.bits.tval }
+    when (u.io.xcpt.valid) { lastTval := u.io.tval }
+    cfio.tval := lastTval
+    cfio.csr.xcpt_tval := lastTval
+    u.io.vec_mem <> ovi_wrapper.io.cf.get.mem
+    u.io.vec_conv := ovi_wrapper.io.cf.get.conv
+    ovi_wrapper.io.cf.get.ctl    := cfio.csr.ctl
+    ovi_wrapper.io.cf.get.base   := cfio.csr.base
+    ovi_wrapper.io.cf.get.bound  := cfio.csr.bound
+    ovi_wrapper.io.cf.get.synced := u.io.synced
+    // a faulting spm_ld/spm_st sets the sticky spm_ctl fault code (the scalar unit is idle then)
+    when (ovi_wrapper.io.cf.get.fault.valid) {
+      cfio.csr.set_fault.valid := true.B
+      cfio.csr.set_fault.bits  := ovi_wrapper.io.cf.get.fault.bits.code
+    }
+    u.io.req.noenq()
+    u
+  }
 
   ovi_wrapper.io.vconfig <> io.core.vconfig
   ovi_wrapper.io.vxrm    <> io.core.vxrm
@@ -256,6 +288,7 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   req_queue.io.deq.nodeq()
   vec_config_unit.io.req.noenq()
   ovi_wrapper.io.req.noenq()
+  val cf_resp_valid = cf_unit.map(_.io.resp.valid).getOrElse(false.B)
 
   // vstart != 0 is only ever seen by one vector instruction (the first after csrw vstart / a trap). CSR vstart is
   // cleared at ROB commit (not at issue), so such an instruction is issued only when it is the ROB head (it can no
@@ -294,13 +327,22 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   }.elsewhen(req_queue_uopc_is_config && !config_block && !ovi_wrapper.io.resp.valid && !ff_busy) {
     vec_config_unit.io.req <> req_queue.io.deq
   }
+  cf_unit.foreach { u =>
+    when (req_queue_uopc_is_cf) { u.io.req <> req_queue.io.deq }
+  }
 
   when(ovi_wrapper.io.resp.valid) {
     io.resp <> ovi_wrapper.io.resp
     vec_config_unit.io.resp.nodeq()
+    cf_unit.foreach(_.io.resp.nodeq())
+  }.elsewhen(cf_resp_valid) {
+    io.resp <> cf_unit.get.io.resp
+    vec_config_unit.io.resp.nodeq()
+    ovi_wrapper.io.resp.nodeq()
   }.otherwise {
     io.resp <> vec_config_unit.io.resp
     ovi_wrapper.io.resp.nodeq()
+    cf_unit.foreach(_.io.resp.nodeq())
   }
 
   // vstart is reset by the core when a non-trapping vector instruction commits (reset_vstart is unused now)
@@ -310,6 +352,7 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   io.core.set_vxsat := ovi_wrapper.io.set_vxsat
   io.core.set_vl_ff       := ovi_wrapper.io.set_vl_ff
   io.core.xcpt            := ovi_wrapper.io.xcpt
+  cf_unit.foreach { u => when (u.io.xcpt.valid) { io.core.xcpt := u.io.xcpt } }
   io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
   io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
 }

@@ -62,6 +62,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
     val trace = Output(Vec(coreParams.retireWidth, new TracedInstruction))
     val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W)
+    // CacheFlex SPM aperture / coherent bridge port (to the tile's CacheFlex bridge)
+    val cacheflex = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(_ => new freechips.rocketchip.cacheflex.CacheFlexMemIO)
   }
   //**********************************
   // construct all of the modules
@@ -262,7 +264,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
     new freechips.rocketchip.rocket.EventSet((mask, hits) => (mask & hits).orR, Seq(
 //      ("I$ blocked",                        () => icache_blocked),
-      ("nop",                               () => false.B),
+      ("branch misprediction",              () => brupdate.b2.mispredict),  // CacheFlex isa_squash evidence
       // ("branch misprediction",              () => br_unit.brinfo.mispredict),
       // ("control-flow target misprediction", () => br_unit.brinfo.mispredict &&
       //                                             br_unit.brinfo.cfi_type === CFI_JALR),
@@ -293,6 +295,34 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     vec_exe_unit.io.ovi.vxrm := csr.io.vector.get.vxrm
     vec_exe_unit.io.ovi.vstart := csr.io.vector.get.vstart
     io.lsu.VGen <> vec_exe_unit.io.ovi.vGenIO 
+  }
+
+  // ---------------- CacheFlex: CSRs, retired-instruction counters, SPM port
+  val cf_busy = WireDefault(false.B)
+  for (cfcsr <- csr.io.cacheflex; cfexe <- vec_exe_unit.io.ovi.cf; cfmem <- io.cacheflex) {
+    import freechips.rocketchip.cacheflex.{CacheFlexParams => CFP}
+    cfexe.csr.ctl     := cfcsr.ctl
+    cfexe.csr.base    := cfcsr.base
+    cfexe.csr.bound   := cfcsr.bound
+    cfexe.csr.backing := cfcsr.backing
+    cfcsr.set_waymap := cfexe.csr.set_waymap
+    cfcsr.set_fault  := cfexe.csr.set_fault
+    cfcsr.cfg_write  := cfexe.csr.cfg_write
+    cfcsr.xcpt_tval  := cfexe.csr.xcpt_tval
+    cfcsr.vlenb      := cfexe.csr.vlenb
+    cfcsr.pending    := cfexe.csr.pending
+    // retired spm_ld/st/cp/wb are counted at ROB commit (squashed or faulting instructions never commit)
+    def committed(f3: Int) = (0 until coreWidth).map { w =>
+      val u = rob.io.commit.uops(w)
+      rob.io.commit.arch_valids(w) && u.is_cf && u.inst(6, 0) === CFP.SPM_LD_OPCODE.U && u.inst(14, 12) === f3.U
+    }.reduce(_ || _)
+    cfcsr.events := cfexe.csr.events
+    cfcsr.events.ld := committed(CFP.SPM_LD_FUNCT3)
+    cfcsr.events.st := committed(CFP.SPM_ST_FUNCT3)
+    cfcsr.events.cp := committed(CFP.SPM_CP_FUNCT3)
+    cfcsr.events.wb := committed(CFP.SPM_WB_FUNCT3)
+    cfmem <> cfexe.mem
+    cf_busy := cfexe.busy
   }
 
   //****************************************
@@ -1473,6 +1503,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   when (rob.io.commit.valids.asUInt.orR ||
         csr.io.csr_stall ||
         io.rocc.busy ||
+        cf_busy ||        // a CacheFlex operation (e.g. a deallocation sweep) is making progress
         reset.asBool) {
     idle_cycles := 0.U
   }

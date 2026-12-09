@@ -591,6 +591,35 @@ object RoCCDecode extends DecodeConstants
 
 
 /**
+ * CacheFlex instructions (encodings generated from contracts/interface_registry.json).
+ * All are unique (serialized: dispatched on an empty ROB with a drained STQ) and routed to the vector
+ * execution unit, where spm_ld/spm_st use the VPU datapath and the scalar ops use the CacheFlexUnit.
+ */
+object CacheFlexDecode extends DecodeConstants
+{
+  import freechips.rocketchip.cacheflex.{CacheFlexParams => CFP}
+  val table: Array[(BitPat, List[BitPat])] = Array(
+                    //                                                                    frs3_en                       wakeup_delay
+                    //  is val inst?                                                      |  imm sel                    |    bypassable (aka, known/fixed latency)
+                    //  |  is fp inst?                                                    |  |     uses_ldq             |    |  is_br
+                    //  |  |  is single-prec?                             rs1 regtype     |  |     |  uses_stq          |    |  |
+                    //  |  |  |  micro-code                               |       rs2 type|  |     |  |  is_amo         |    |  |
+                    //  |  |  |  |           iq-type  func unit   dst     |       |       |  |     |  |  |  is_fence    |    |  |
+                    //  |  |  |  |           |        |           regtype |       |       |  |     |  |  |  |  is_fencei|    |  |  is breakpoint or ecall?
+                    //  |  |  |  |           |        |           |       |       |       |  |     |  |  |  |  |  mem   |    |  |  |  is unique?
+                    //  |  |  |  |           |        |           |       |       |       |  |     |  |  |  |  |  cmd   |    |  |  |  |  flush on commit
+                    //  |  |  |  |           |        |           |       |       |       |  |     |  |  |  |  |  |     |    |  |  |  |  |  csr cmd   is_vec
+    CFP.SPM_LD      -> List(Y, N, X, uopVEC,     IQT_VEC, FU_VEC,     RT_VEC, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, Y),
+    CFP.SPM_ST      -> List(Y, N, X, uopVEC,     IQT_VEC, FU_VEC,     RT_X,   RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, Y),
+    CFP.SPM_CP      -> List(Y, N, X, uopCF,      IQT_VEC, FU_VEC,     RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    CFP.SPM_WB      -> List(Y, N, X, uopCF,      IQT_VEC, FU_VEC,     RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    CFP.SPM_CONFIG  -> List(Y, N, X, uopCF,      IQT_VEC, FU_VEC,     RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, Y, CSR.N, N),
+    CFP.SPM_ALLOCATE-> List(Y, N, X, uopCF,      IQT_VEC, FU_VEC,     RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, Y, CSR.N, N),
+    CFP.SPM_DEALLOCATE->List(Y, N, X, uopCF,     IQT_VEC, FU_VEC,     RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, Y, CSR.N, N)
+  )
+}
+
+/**
  * IO bundle for the Decode unit
  */
 class DecodeUnitIo(implicit p: Parameters) extends BoomBundle
@@ -622,6 +651,10 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   if (usingRoCC) decode_table ++= RoCCDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
   if (usingVector) decode_table ++= VDecode.table
+  val usingCacheFlex = p(freechips.rocketchip.cacheflex.CacheFlexKey).isDefined
+  require(!(usingCacheFlex && usingRoCC), "CacheFlex uses the custom-0/custom-1 opcodes; RoCC must be disabled")
+  require(!usingCacheFlex || usingVector, "CacheFlex requires the Ocelot vector unit")
+  if (usingCacheFlex) decode_table ++= CacheFlexDecode.table
 
   val inst = uop.inst
 
@@ -635,6 +668,9 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   val sfence = cs.uopc === uopSFENCE
 
   val cs_legal = cs.legal
+  // CacheFlex: custom-1 (spm_config/allocate/deallocate) are S/M-mode only
+  val is_cf = usingCacheFlex.B && cs.legal && (inst(6,0) === 0x0B.U || inst(6,0) === 0x2B.U)
+  val cf_privileged = is_cf && inst(6,0) === 0x2B.U
 //   dontTouch(cs_legal)
 
   val id_illegal_insn = !cs_legal ||
@@ -644,7 +680,8 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
     cs.is_amo && !io.status.isa('a'-'a')  ||
     (cs.fp_val && !cs.fp_single) && !io.status.isa('d'-'a') ||
     csr_en && (io.csr_decode.read_illegal || !csr_ren && io.csr_decode.write_illegal) ||
-    ((sfence || system_insn) && io.csr_decode.system_illegal)
+    ((sfence || system_insn) && io.csr_decode.system_illegal) ||
+    (cf_privileged && io.status.prv === freechips.rocketchip.rocket.PRV.U.U)
 
 //     cs.div && !csr.io.status.isa('m'-'a') || TODO check for illegal div instructions
 
@@ -708,6 +745,7 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   uop.uses_stq   := cs.uses_stq
   uop.is_amo     := cs.is_amo
   uop.is_vec     := cs.is_vec
+  uop.is_cf      := is_cf
   uop.is_fence   := cs.is_fence
   uop.is_fencei  := cs.is_fencei
   uop.is_sys_pc2epc   := cs.is_sys_pc2epc

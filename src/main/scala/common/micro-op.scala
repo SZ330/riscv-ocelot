@@ -100,6 +100,7 @@ class MicroOp(implicit p: Parameters) extends BoomBundle
   val is_fencei        = Bool()
   val is_amo           = Bool()
   val is_vec           = Bool()
+  val is_cf            = Bool()                      // CacheFlex instruction (spm_* ); always is_unique
   val is_empty_st      = Bool()
   val last_vec_stq     = Bool()                // Release stq allocated for a vector store
   val uses_ldq         = Bool()
@@ -154,7 +155,8 @@ class MicroOp(implicit p: Parameters) extends BoomBundle
 
   // Is it possible for this uop to misspeculate, preventing the commit of subsequent uops?
   def unsafe           = (uses_ldq && !is_vec) || ((uses_stq && !is_vec) && !is_fence) || is_br || is_jalr ||
-                         is_vec // vector ops stay unsafe until the VPU completes them (they may raise exceptions)
+                         is_vec || // vector ops stay unsafe until the VPU completes them (they may raise exceptions)
+                         is_cf     // CacheFlex ops may raise spm_fault
 
   def fu_code_is(_fu: UInt) = (fu_code & _fu) =/= 0.U
 }

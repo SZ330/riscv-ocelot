@@ -17,6 +17,7 @@ import boom.lsu.{LSUExeIO}
 import hardfloat._
 import boom.exu.OviScoreboard // moved the SB to a different file
 import chisel3.dontTouch // this is for debugging purposes
+import freechips.rocketchip.cacheflex.{CacheFlexKey, CacheFlexMemIO, CacheFlexParams => CP, CacheFlexFields => CF}
 
 class EnhancedFuncUnitReq(xLen: Int, vLen: Int)(implicit p: Parameters) extends Bundle {
   val vconfig = new VConfig()
@@ -65,11 +66,73 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
       val brupdate     = Input(new BrUpdateInfo())
       val exception    = Input(Bool())
     }
+
+    // CacheFlex spm_ld / spm_st datapath
+    val cf = p(CacheFlexKey).map(_ => new Bundle {
+      val ctl    = Input(UInt(64.W))
+      val base   = Input(UInt(64.W))
+      val bound  = Input(UInt(64.W))
+      val synced = Input(Bool())
+      val mem    = new CacheFlexMemIO
+      val conv   = Output(new Bundle { val clean = Bool(); val dirty = Bool() })
+      val fault  = Output(Valid(new Bundle { val code = UInt(8.W); val tval = UInt(64.W) }))
+      val busy   = Output(Bool())
+    })
   })
 
   io := DontCare
   val vpu = Module(new tt_vpu_ovi(vLen))
   val scoreboard = Module(new OviScoreboard(32))
+
+  // ================= CacheFlex: spm_ld / spm_st =================
+  // The VPU executes spm_ld/spm_st as unit-stride vle<SEW>.v / vse<SEW>.v (so vl, vstart, the mask and vtype are
+  // handled by the VPU itself); the memory packets they generate are redirected to the SPM port instead of the LSU.
+  // Illegal encodings / vtype and spm_fault conditions are checked here at issue: the VPU is then told vill=1 so the
+  // instruction completes as illegal with zero side effect, and spm_fault replaces the cause at completion.
+  val usingCF = p(CacheFlexKey).isDefined
+  val req_bits = WireInit(io.req.bits)
+  val req_is_spm = usingCF.B && io.req.bits.uop.is_cf
+  val spm_force_illegal = WireDefault(false.B)
+  val spmFaultValid = RegInit(false.B)
+  val spmFaultSb    = Reg(UInt(5.W))
+  val spmFaultCode  = Reg(UInt(8.W))
+  val spmFaultTval  = Reg(UInt(64.W))
+  val spmVlenb      = vLen / 8
+  val spmSlots      = math.max(1, spmVlenb / CP.L2_LINE_BYTES)
+  val spmBase       = Reg(UInt(64.W))
+  val spmConvLeft   = RegInit(0.U(2.W))     // slots still to convert for the current instruction
+  val spmConvBusy   = RegInit(false.B)      // a CONVERT request is outstanding
+  val spmConvIdx    = Reg(UInt(1.W))
+  val spmActive     = RegInit(false.B)      // an spm_ld/spm_st is between issue and memop completion
+  val spmIssueNow   = WireDefault(false.B)
+  if (usingCF) {
+    val cf = io.cf.get
+    val inst = io.req.bits.uop.inst
+    val isSt = inst(12)
+    val vm = inst(25)
+    val vreg = inst(11, 7)
+    val vt = io.vconfig.vtype
+    val lmulGt1 = !vt.vlmul_sign && vt.vlmul_mag =/= 0.U
+    val illegal = vt.vill || lmulGt1 || (!isSt && !vm && vreg === 0.U)
+    val (bad, code) = CacheFlexAddr.checkAccess(cf.ctl, cf.base, cf.bound, io.req.bits.rs1_data, spmVlenb.U)
+    val widthEnc = VecInit(0.U(3.W), 5.U(3.W), 6.U(3.W), 7.U(3.W))(vt.vsew(1, 0))
+    val newInst = Cat(0.U(6.W), vm, 0.U(5.W), inst(19, 15), widthEnc, inst(11, 7), Mux(isSt, 0x27.U(7.W), 0x07.U(7.W)))
+    when (req_is_spm) { req_bits.uop.inst := newInst }
+    spm_force_illegal := req_is_spm && (illegal || bad)
+    when (io.req.fire && req_is_spm && !illegal && bad) {
+      spmFaultValid := true.B
+      spmFaultSb    := scoreboard.io.next_sb_id
+      spmFaultCode  := code
+      spmFaultTval  := io.req.bits.rs1_data
+    }
+    spmIssueNow := io.req.fire && req_is_spm && !illegal && !bad
+    when (spmIssueNow) {
+      spmBase := io.req.bits.rs1_data
+      spmConvLeft := spmSlots.U
+      spmConvIdx := 0.U
+      spmActive := true.B
+    }
+  }
 
   // == sb connections ==
   scoreboard.io.insert.bits := io.req.bits.uop // insert uop
@@ -128,10 +191,19 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   val vfault_trim = vfault_done && vfault_fof && (vfault_cur.idx =/= 0.U)
   val vfault_trap = vfault_done && !vfault_trim
 
+  val spm_fault_hit = spmFaultValid && vpu.io.completed_valid && vpu.io.completed_illegal &&
+                      vpu.io.completed_sb_id === spmFaultSb
+  when (spm_fault_hit) { spmFaultValid := false.B }
+  io.cf.foreach { cf =>
+    cf.fault.valid := spm_fault_hit
+    cf.fault.bits.code := spmFaultCode
+    cf.fault.bits.tval := spmFaultTval
+  }
   io.xcpt.valid         := (vpu.io.completed_valid && vpu.io.completed_illegal) || vfault_trap
   io.xcpt.bits.uop      := resp_uop
-  io.xcpt.bits.cause    := Mux(vpu.io.completed_illegal, freechips.rocketchip.rocket.Causes.illegal_instruction.U, vfault_cur.cause)
-  io.xcpt.bits.badvaddr := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.addr)
+  io.xcpt.bits.cause    := Mux(spm_fault_hit, CP.SPM_FAULT_CAUSE.U,
+                           Mux(vpu.io.completed_illegal, freechips.rocketchip.rocket.Causes.illegal_instruction.U, vfault_cur.cause))
+  io.xcpt.bits.badvaddr := Mux(spm_fault_hit, spmFaultTval, Mux(vpu.io.completed_illegal, 0.U, vfault_cur.addr))
   io.xcpt_vstart        := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.idx)
   io.xcpt_has_vstart    := !vpu.io.completed_illegal && vfault_trap
   io.set_vl_ff.valid       := vfault_trim
@@ -243,9 +315,9 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
 
   val req_uop = io.req.bits.uop
   // an illegal load/store never reaches the VPU memory sync handshake, so it must not occupy vLSIQueue/sbIdQueue
-  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq) && !vpu.io.issue_illegal) {
+  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq || req_is_spm) && !vpu.io.issue_illegal) {
     vLSIQueue.io.enq.valid := true.B
-    vLSIQueue.io.enq.bits.req     := io.req.bits
+    vLSIQueue.io.enq.bits.req     := req_bits
     vLSIQueue.io.enq.bits.vconfig := io.vconfig
     vLSIQueue.io.enq.bits.vxrm    := io.vxrm
     vLSIQueue.io.enq.bits.fcsr_rm := io.fcsr_rm
@@ -370,9 +442,12 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   storeGen.io.vdb_data.data := vecDataBuffer.io.data_out.bits
   storeGen.io.kill := false.B // TODO: Connect to appropriate kill signal
 
-  // Shadow outputs - connect to actual LSU ready signals
-  loadGen.io.load_packet.ready := io.vGenIO.req.ready
-  storeGen.io.store_packet.ready := io.vGenIO.req.ready
+  // Shadow outputs - connect to actual LSU ready signals (SPM packets are consumed by the SPM path below)
+  val ld_pkt_spm = usingCF.B && loadGen.io.load_packet.bits.uop.is_cf
+  val st_pkt_spm = usingCF.B && storeGen.io.store_packet.bits.uop.is_cf
+  val spm_pkt_ready = WireDefault(false.B)
+  loadGen.io.load_packet.ready := Mux(ld_pkt_spm, spm_pkt_ready, io.vGenIO.req.ready)
+  storeGen.io.store_packet.ready := Mux(st_pkt_spm, spm_pkt_ready, io.vGenIO.req.ready)
   
   // Connect buffer ready signals (shadow connections)
   maskIdxBuffer.io.mask_idx_out.ready := loadGen.io.mask_idx.ready || storeGen.io.mask_idx.ready
@@ -431,7 +506,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
 
   val fakeLoadReturnQueue = Module(new Queue(UInt(34.W), fakeLoadDepth))
   fakeLoadReturnQueue.io.deq.ready := false.B 
-  fakeLoadReturnQueue.io.enq.valid := gen_active && gen_is_load && loadGen.io.load_packet.valid && loadGen.io.load_packet.bits.is_fake
+  fakeLoadReturnQueue.io.enq.valid := gen_active && gen_is_load && loadGen.io.load_packet.valid && loadGen.io.load_packet.bits.is_fake &&
+                                      (!ld_pkt_spm || spm_pkt_ready) // SPM fake packets are enqueued exactly when consumed
   fakeLoadReturnQueue.io.enq.bits := seq_id
 
   // Fake returns of load packets the LSU suppressed because of a memory fault (the faulting packet and all later
@@ -450,7 +526,7 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   assert(!(io.vGenIO.fakeRet.valid && !lsuFakeRetQueue.io.enq.ready), "OviWrapper: LSU fake return queue overflow")
 
   // Override the original OVI→LSU outputs with generator outputs
-  when (gen_active && gen_is_load && loadGen.io.load_packet.valid) {
+  when (gen_active && gen_is_load && loadGen.io.load_packet.valid && !ld_pkt_spm) {
     // Load packet → LSU req interface
     io.vGenIO.req.valid := loadGen.io.load_packet.valid
     io.vGenIO.req.bits.uop := loadGen.io.load_packet.bits.uop
@@ -478,7 +554,7 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
     io.vGenIO.reqHelp.bits.isFake := loadGen.io.load_packet.bits.is_fake
     io.vGenIO.reqHelp.bits.elemIdx  := loadGen.io.load_packet.bits.elem_idx
     io.vGenIO.reqHelp.bits.elemAddr := loadGen.io.load_packet.bits.vaddr
-  } .elsewhen (gen_active && !gen_is_load && storeGen.io.store_packet.valid) {
+  } .elsewhen (gen_active && !gen_is_load && storeGen.io.store_packet.valid && !st_pkt_spm) {
     // Store packet → LSU req interface  
     io.vGenIO.req.valid := storeGen.io.store_packet.valid
     io.vGenIO.req.bits.uop := storeGen.io.store_packet.bits.uop
@@ -517,6 +593,112 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
 
 
 /*
+   CacheFlex SPM path: conversions, then one SPM port transaction per (non-fake) packet
+*/
+  val spmRetValid = RegInit(false.B)
+  val spmRetData  = Reg(UInt(64.W))
+  val spmRetSeq   = Reg(UInt(34.W))
+  val spmRetMaskV = Reg(Bool())
+  val spmRetMask  = Reg(UInt(32.W))
+  val spmDonePend = RegInit(false.B)
+  val spmDoneSb   = Reg(UInt(5.W))
+  val spmPktBusy  = RegInit(false.B)        // a DATA transaction for a packet is outstanding
+  val spmPktLast  = Reg(Bool())
+  val spmPktIsLd  = Reg(Bool())
+  val spmPktAddr  = Reg(UInt(6.W))
+  val spmPktSeq   = Reg(UInt(34.W))
+  val spmPktMaskV = Reg(Bool())
+  val spmPktMask  = Reg(UInt(32.W))
+  val spmPktSb    = Reg(UInt(5.W))
+  if (usingCF) {
+    val cf = io.cf.get
+    val waymap = CF.waymap(cf.ctl)
+    def slot(off: UInt) = (CacheFlexAddr.rankToWay(waymap, CacheFlexAddr.rankOf(off)), CacheFlexAddr.setOf(off))
+    val convOff = spmBase + (spmConvIdx.pad(64) << 6)
+    val (cWay, cSet) = slot(convOff)
+    val convPending = spmConvLeft =/= 0.U
+
+    val ldp = loadGen.io.load_packet
+    val stp = storeGen.io.store_packet
+    val pktValid = gen_active && Mux(gen_is_load, ldp.valid && ld_pkt_spm, stp.valid && st_pkt_spm)
+    val pktFake  = Mux(gen_is_load, ldp.bits.is_fake, stp.bits.is_fake)
+    val pktLast  = Mux(gen_is_load, ldp.bits.last, stp.bits.last)
+    val pktSb    = Mux(gen_is_load, ldp.bits.sb_id, stp.bits.sb_id)
+    val pktAddr  = Mux(gen_is_load, ldp.bits.addr & ~7.U(64.W), stp.bits.addr)
+    val (pWay, pSet) = slot(pktAddr)
+    val stBytes  = 1.U << stp.bits.mem_size
+    val stMask   = (((1.U(9.W) << stBytes) - 1.U) << stp.bits.addr(5, 0))(63, 0)
+    val stData   = (stp.bits.data.pad(512) << (stp.bits.addr(5, 0) << 3))(511, 0)
+    val ldSeq = Cat(ldp.bits.sb_id(4, 0), ldp.bits.el_count(6, 0), ldp.bits.el_off(5, 0),
+                    Cat(0.U((11 - log2Ceil(vpuVlen / 8)).W), ldp.bits.el_id), ldp.bits.v_reg(4, 0))
+
+    val canIssue = cf.synced && !convPending && !spmConvBusy && !spmPktBusy && !spmRetValid && !spmDonePend
+    cf.mem.req.valid := false.B
+    cf.mem.req.bits := DontCare
+    cf.mem.req.bits.mask := 0.U
+    cf.mem.resp.ready := spmConvBusy || spmPktBusy
+    cf.conv.clean := false.B
+    cf.conv.dirty := false.B
+
+    // 1) lazy first-touch conversion of each slot touched by the instruction (1 slot, or 2 at VLEN=1024)
+    when (convPending && !spmConvBusy && cf.synced) {
+      cf.mem.req.valid := true.B
+      cf.mem.req.bits.write := false.B
+      cf.mem.req.bits.addr := CacheFlexAddr.aperture(CP.AP_OP_CONVERT, cWay, cSet)
+      cf.mem.req.bits.size := 3.U
+      when (cf.mem.req.fire) { spmConvBusy := true.B }
+    }
+    when (spmConvBusy && cf.mem.resp.fire) {
+      spmConvBusy := false.B
+      spmConvLeft := spmConvLeft - 1.U
+      spmConvIdx := spmConvIdx + 1.U
+      cf.conv.clean := cf.mem.resp.bits.data(1, 0) === 1.U
+      cf.conv.dirty := cf.mem.resp.bits.data(1, 0) === 2.U
+    }
+
+    // 2) packets: fake load packets go to the fake-return queue, fake stores are dropped
+    spm_pkt_ready := canIssue && Mux(pktFake, Mux(gen_is_load, fakeLoadReturnQueue.io.enq.ready, true.B), cf.mem.req.ready)
+    when (pktValid && canIssue && !pktFake) {
+      cf.mem.req.valid := true.B
+      cf.mem.req.bits.write := !gen_is_load
+      cf.mem.req.bits.addr := CacheFlexAddr.aperture(CP.AP_OP_DATA, pWay, pSet, pktAddr(5, 0))
+      cf.mem.req.bits.size := Mux(gen_is_load, 3.U, stp.bits.mem_size)
+      cf.mem.req.bits.data := stData
+      cf.mem.req.bits.mask := Mux(gen_is_load, 0.U, stMask)
+    }
+    val pktFire = pktValid && spm_pkt_ready
+    when (pktFire && !pktFake) {
+      spmPktBusy  := true.B
+      spmPktLast  := pktLast
+      spmPktIsLd  := gen_is_load
+      spmPktAddr  := pktAddr(5, 0)
+      spmPktSeq   := ldSeq
+      spmPktMaskV := ldp.bits.mask_valid
+      spmPktMask  := ldp.bits.mask_data(31, 0)
+      spmPktSb    := pktSb
+    }
+    when (pktFire && pktFake && pktLast) {
+      spmDonePend := true.B
+      spmDoneSb := pktSb
+    }
+    when (spmPktBusy && cf.mem.resp.fire) {
+      spmPktBusy := false.B
+      when (spmPktIsLd) {
+        spmRetValid := true.B
+        spmRetData  := (cf.mem.resp.bits.data >> (spmPktAddr << 3))(63, 0)
+        spmRetSeq   := spmPktSeq
+        spmRetMaskV := spmPktMaskV
+        spmRetMask  := spmPktMask
+      }
+      when (spmPktLast) {
+        spmDonePend := true.B
+        spmDoneSb := spmPktSb
+      }
+    }
+    cf.busy := spmActive
+  }
+
+/*
    Parse LSU response
 */
   val LSUReturnLoadValid = WireInit(false.B)
@@ -549,14 +731,33 @@ when (vectorDone === 1.U) {
    MemSbId := PriorityEncoder (MemSb)
    MemSb := MemSb.bitSet (MemSbId, false.B)
 }
-MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbResidue
+val lsu_sync_end = (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbResidue
+MemSyncEnd := lsu_sync_end
+// CacheFlex: an SPM load/store completes once all its load data (real and fake) has been returned to the VPU
+val spm_done_fire = spmDonePend && !lsu_sync_end && !spmRetValid && !fakeLoadReturnQueue.io.deq.valid
+when (spm_done_fire) {
+  MemSyncEnd := true.B
+  MemSbId := spmDoneSb
+  spmDonePend := false.B
+  spmActive := false.B
+}
 
   
 
-  MemLoadValid := LSUReturnLoadValid || fakeLoadReturnQueue.io.deq.valid || lsuFakeRetQueue.io.deq.valid
+  MemLoadValid := LSUReturnLoadValid || fakeLoadReturnQueue.io.deq.valid || lsuFakeRetQueue.io.deq.valid || spmRetValid
   MemSeqId := Cat (seqSbId, seqElCount, seqElOff, seqElId, seqVreg) 
 
-  when (LSUReturnLoadValid) {
+  when (spmRetValid) {
+    MemLoadData := Cat(0.U, spmRetData)
+    seqSbId    := spmRetSeq(33, 29)
+    seqElCount := spmRetSeq(28, 22)
+    seqElOff   := spmRetSeq(21, 16)
+    seqElId    := spmRetSeq(15, 5)
+    seqVreg    := spmRetSeq(4, 0)
+    MemReturnMaskValid := spmRetMaskV
+    MemReturnMask := spmRetMask
+    spmRetValid := false.B
+  }.elsewhen (LSUReturnLoadValid) {
     MemLoadData := LSUReturnData    
     seqSbId := io.vGenIO.resp.bits.sbId
     seqElCount := io.vGenIO.resp.bits.elemCount
@@ -593,7 +794,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
   vpu.io.clk := clock
   vpu.io.reset_n := ~reset.asBool
   vpu.io.issue_valid := io.req.fire
-  vpu.io.issue_inst := io.req.bits.uop.inst
+  vpu.io.issue_inst := req_bits.uop.inst
   vpu.io.issue_sb_id := next_sb_id
   vpu.io.issue_scalar_opnd := Mux(
     io.req.bits.uop.lrs1_rtype === RT_FLT,
@@ -605,7 +806,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
     )
   )
   vpu.io.issue_vcsr := Cat(
-    io.vconfig.vtype.vill, // vill
+    io.vconfig.vtype.vill || spm_force_illegal, // vill (forced for illegal/faulting spm_ld/spm_st)
     io.vconfig.vtype.vsew, // vsew
     io.vconfig.vtype.vlmul_mag, // vlmul
     io.fcsr_rm, // frm

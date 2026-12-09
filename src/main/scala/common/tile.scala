@@ -139,6 +139,10 @@ class BoomTile private(
 
   require(tileParams.dcache.get.rowBits == tileParams.icache.get.rowBits)
 
+  // CacheFlex bridge (SPM port + coherent spm_cp/spm_wb transfers)
+  val cacheflexBridge = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(_ => LazyModule(new boom.exu.CacheFlexBridge()))
+  cacheflexBridge.foreach { b => tlMasterXbar.node := b.node }
+
   // ROCC
   val roccs = p(BuildRoCC).map(_(p))
   roccs.map(_.atlNode).foreach { atl => tlMasterXbar.node :=* atl }
@@ -173,6 +177,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
   // Connect the core pipeline to other intra-tile modules
   outer.frontend.module.io.cpu <> core.io.ifu
   core.io.lsu <> lsu.io.core
+  for (b <- outer.cacheflexBridge; c <- core.io.cacheflex) { b.module.io <> c }
 
   //fpuOpt foreach { fpu => core.io.fpu <> fpu.io } RocketFpu - not needed in boom
   core.io.rocc := DontCare

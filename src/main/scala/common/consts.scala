@@ -267,6 +267,7 @@ trait ScalarOpConstants
   val uopVSETVL    = 111.U(UOPC_SZ.W) // Vector Configuration-Setting Instructions
   val uopVSETIVLI  = 112.U(UOPC_SZ.W) // Vector Configuration-Setting Instructions immediate vtype and avl
   val uopVEC       = 114.U(UOPC_SZ.W) // Generic Vector Instructions
+  val uopCF        = 115.U(UOPC_SZ.W) // CacheFlex scalar instructions (spm_config/allocate/deallocate/cp/wb)
 
   // The Bubble Instruction (Machine generated NOP)
   // Insert (XOR x0,x0,x0) which is different from software compiler
