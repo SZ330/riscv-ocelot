@@ -59,6 +59,9 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
       val vl      = UInt(log2Up(maxVLMax + 1).W)
     }))
 
+    // CacheFlex: spm_ld / spm_st issued as vle/vse whose memory packets are served from / into the SPM span
+    val spm = Flipped(new CacheFlexVecIO)
+
     val core = new Bundle {
       val rob_pnr_idx  = Input(UInt(robAddrSz.W))
       val rob_head_idx = Input(UInt(robAddrSz.W))
@@ -241,12 +244,30 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   // Dequeue a request whenever VPU and vLSIQueue are ready
   io.req.ready := vpu_ready && vLSIQueue.io.enq.ready
 
+  // CacheFlex SPM access: LMUL = 1 with the effective vl (the span is exactly one vector register)
+  val issue_vconfig = WireInit(io.vconfig)
+  when (io.spm.active) {
+    issue_vconfig.vl := io.spm.vl
+    issue_vconfig.vtype.vlmul_mag  := 0.U
+    issue_vconfig.vtype.vlmul_sign := false.B
+  }
+  // at most one SPM access is in the VPU (CacheFlex instructions are serialized)
+  val spm_busy  = RegInit(false.B)
+  val spm_sb_id = Reg(UInt(5.W))
+  when (io.req.fire && io.spm.active) {
+    spm_busy  := true.B
+    spm_sb_id := next_sb_id
+  } .elsewhen (resp_valid && vpu.io.completed_sb_id === spm_sb_id) {
+    spm_busy  := false.B
+  }
+  when (io.core.exception) { spm_busy := false.B }
+
   val req_uop = io.req.bits.uop
   // an illegal load/store never reaches the VPU memory sync handshake, so it must not occupy vLSIQueue/sbIdQueue
-  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq) && !vpu.io.issue_illegal) {
+  when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq || io.spm.active) && !vpu.io.issue_illegal) {
     vLSIQueue.io.enq.valid := true.B
     vLSIQueue.io.enq.bits.req     := io.req.bits
-    vLSIQueue.io.enq.bits.vconfig := io.vconfig
+    vLSIQueue.io.enq.bits.vconfig := issue_vconfig
     vLSIQueue.io.enq.bits.vxrm    := io.vxrm
     vLSIQueue.io.enq.bits.fcsr_rm := io.fcsr_rm
     vLSIQueue.io.enq.bits.vstart  := io.vstart
@@ -516,16 +537,86 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
 
 
 
+  // ===============  CacheFlex SPM packet emulation  ===============
+  // While an spm_ld / spm_st is in the VPU, its load / store packets never reach the LSU: load packets are answered
+  // from the SPM span (base address 0) and store packets are merged into a span write buffer that the CacheFlex unit
+  // writes to the L2 SPM slot(s); the memop sync end is generated here once the span is complete.
+  val spmVlenb   = vLen / 8
+  val spm_ld_pkt = spm_busy && gen_active && gen_is_load && loadGen.io.load_packet.valid
+  val spm_st_pkt = spm_busy && gen_active && !gen_is_load && storeGen.io.store_packet.valid
+  when (spm_busy) {
+    io.vGenIO.req.valid := false.B
+    io.vGenIO.reqHelp.valid := false.B
+    loadGen.io.load_packet.ready := true.B
+    storeGen.io.store_packet.ready := true.B
+  }
+  val spm_resp = Wire(Valid(new boom.lsu.VGenResp(coreDataBits)))
+  val spm_ld_v = RegInit(false.B)
+  val spm_ld_r = Reg(new boom.lsu.VGenResp(coreDataBits))
+  val spmLdWords = VecInit((0 until spmVlenb / 8).map(i => io.spm.ld_data(64*i+63, 64*i)))
+  spm_ld_v := spm_ld_pkt && !loadGen.io.load_packet.bits.is_fake
+  when (spm_ld_pkt) {
+    val pk = loadGen.io.load_packet.bits
+    spm_ld_r := 0.U.asTypeOf(spm_ld_r)
+    spm_ld_r.s0l1       := true.B
+    spm_ld_r.data       := spmLdWords(pk.addr(log2Ceil(spmVlenb)-1, 3))
+    spm_ld_r.elemID     := pk.el_id
+    spm_ld_r.elemOffset := pk.el_off
+    spm_ld_r.elemCount  := pk.el_count
+    spm_ld_r.vRegID     := pk.v_reg
+    spm_ld_r.sbId       := pk.sb_id
+    spm_ld_r.strideDir  := pk.dir
+    spm_ld_r.isMask     := pk.mask_valid
+    spm_ld_r.Mask       := pk.mask_data(31, 0)
+  }
+  // memop sync end of a load: two cycles after the last packet (after the last data return)
+  val spm_ld_done1 = RegNext(spm_ld_pkt && loadGen.io.load_packet.bits.last, false.B)
+  val spm_ld_done2 = RegNext(spm_ld_done1, false.B)
+
+  val spm_st_buf  = Reg(Vec(spmVlenb, UInt(8.W)))
+  val spm_st_mask = Reg(Vec(spmVlenb, Bool()))
+  when (io.req.fire && io.spm.active) { spm_st_mask.foreach(_ := false.B) }
+  when (spm_st_pkt && !storeGen.io.store_packet.bits.is_fake) {
+    val pk = storeGen.io.store_packet.bits
+    val base = pk.addr(log2Ceil(spmVlenb)-1, 0)
+    for (b <- 0 until coreDataBits / 8) {
+      when (b.U < (1.U << pk.mem_size)) {
+        spm_st_buf(base + b.U)  := pk.data(8*b+7, 8*b)
+        spm_st_mask(base + b.U) := true.B
+      }
+    }
+  }
+  io.spm.st.valid     := RegNext(spm_st_pkt && storeGen.io.store_packet.bits.last, false.B)
+  io.spm.st.bits.data := spm_st_buf.asUInt
+  io.spm.st.bits.mask := spm_st_mask.asUInt
+
+  spm_resp.valid := spm_ld_v || spm_ld_done2 || io.spm.st_done
+  spm_resp.bits  := Mux(spm_ld_v, spm_ld_r, 0.U.asTypeOf(spm_resp.bits))
+  when (spm_ld_done2) {
+    spm_resp.bits.vectorDone   := true.B
+    spm_resp.bits.vectorDoneLd := true.B
+    spm_resp.bits.sbIdDoneLd   := spm_sb_id
+  }
+  when (io.spm.st_done) {
+    spm_resp.bits.vectorDone   := true.B
+    spm_resp.bits.vectorDoneSt := true.B
+    spm_resp.bits.sbIdDoneSt   := spm_sb_id
+  }
+  // the LSU is idle while an SPM access is in flight (all older memory operations have committed)
+  val vresp = Wire(Valid(new boom.lsu.VGenResp(coreDataBits)))
+  vresp := Mux(spm_busy, spm_resp, io.vGenIO.resp)
+  assert(!(spm_busy && io.vGenIO.resp.valid), "CacheFlex: LSU vector response during an SPM access")
+
 /*
    Parse LSU response
 */
   val LSUReturnLoadValid = WireInit(false.B)
-  LSUReturnLoadValid := io.vGenIO.resp.valid && io.vGenIO.resp.bits.s0l1  // needs fixing later if we are overlapping
+  LSUReturnLoadValid := vresp.valid && vresp.bits.s0l1  // needs fixing later if we are overlapping
   val LSUReturnData = WireInit(0.U(oviWidth.W))
-  when (io.vGenIO.resp.bits.strideDir){  // negative
-       LSUReturnData := Cat(io.vGenIO.resp.bits.data ((lsuDmemWidth-1), 0), 0.U((oviWidth-lsuDmemWidth).W))
+  when (vresp.bits.strideDir){  // negative
+       LSUReturnData := Cat(vresp.bits.data ((lsuDmemWidth-1), 0), 0.U((oviWidth-lsuDmemWidth).W))
     }.otherwise {
-      LSUReturnData := Cat(0.U, io.vGenIO.resp.bits.data ((lsuDmemWidth-1), 0))
+      LSUReturnData := Cat(0.U, vresp.bits.data ((lsuDmemWidth-1), 0))
     }
 
 /*
@@ -536,20 +627,20 @@ MemSbId := 0.U
 val MemSb = RegInit(0.U(32.W))
 val vectorDone = WireInit(0.U(2.W))
 val MemSbResidue = WireInit(false.B)
-vectorDone := Cat (io.vGenIO.resp.bits.vectorDoneLd, io.vGenIO.resp.bits.vectorDoneSt)
+vectorDone := Cat (vresp.bits.vectorDoneLd, vresp.bits.vectorDoneSt)
 when (vectorDone === 1.U) {
-   MemSbId := io.vGenIO.resp.bits.sbIdDoneSt  
+   MemSbId := vresp.bits.sbIdDoneSt  
 }.elsewhen (vectorDone === 2.U) {
-   MemSbId := io.vGenIO.resp.bits.sbIdDoneLd 
+   MemSbId := vresp.bits.sbIdDoneLd 
 }.elsewhen (vectorDone === 3.U) {
-   MemSbId := io.vGenIO.resp.bits.sbIdDoneLd
-   MemSb := MemSb.bitSet (io.vGenIO.resp.bits.sbIdDoneSt, true.B)
+   MemSbId := vresp.bits.sbIdDoneLd
+   MemSb := MemSb.bitSet (vresp.bits.sbIdDoneSt, true.B)
 }.elsewhen (MemSb =/= 0.U) {
    MemSbResidue := true.B 
    MemSbId := PriorityEncoder (MemSb)
    MemSb := MemSb.bitSet (MemSbId, false.B)
 }
-MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbResidue
+MemSyncEnd := (vresp.bits.vectorDone && vresp.valid) || MemSbResidue
 
   
 
@@ -558,14 +649,14 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
 
   when (LSUReturnLoadValid) {
     MemLoadData := LSUReturnData    
-    seqSbId := io.vGenIO.resp.bits.sbId
-    seqElCount := io.vGenIO.resp.bits.elemCount
-    seqElOff := io.vGenIO.resp.bits.elemOffset
-    seqElId := Cat(0.U(3.W), io.vGenIO.resp.bits.elemID)
-    seqVreg := io.vGenIO.resp.bits.vRegID
+    seqSbId := vresp.bits.sbId
+    seqElCount := vresp.bits.elemCount
+    seqElOff := vresp.bits.elemOffset
+    seqElId := Cat(0.U(3.W), vresp.bits.elemID)
+    seqVreg := vresp.bits.vRegID
     
-    MemReturnMaskValid := io.vGenIO.resp.bits.isMask
-    MemReturnMask := io.vGenIO.resp.bits.Mask
+    MemReturnMaskValid := vresp.bits.isMask
+    MemReturnMask := vresp.bits.Mask
   }.elsewhen (fakeLoadReturnQueue.io.deq.valid) {    
     MemLoadData := 0.U     
     seqSbId := fakeLoadReturnQueue.io.deq.bits (33, 29)
@@ -605,15 +696,15 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
     )
   )
   vpu.io.issue_vcsr := Cat(
-    io.vconfig.vtype.vill, // vill
-    io.vconfig.vtype.vsew, // vsew
-    io.vconfig.vtype.vlmul_mag, // vlmul
+    issue_vconfig.vtype.vill, // vill
+    issue_vconfig.vtype.vsew, // vsew
+    issue_vconfig.vtype.vlmul_mag, // vlmul
     io.fcsr_rm, // frm
     io.vxrm, // vxrm
-    Cat(0.U((15-log2Ceil(vLen+1)).W), io.vconfig.vl), // vl
+    Cat(0.U((15-log2Ceil(vLen+1)).W), issue_vconfig.vl), // vl
     Cat(0.U((14-log2Ceil(vLen+1)).W), io.vstart), // vstart
   )
-  vpu.io.issue_vcsr_lmulb2 := io.vconfig.vtype.vlmul_sign
+  vpu.io.issue_vcsr_lmulb2 := issue_vconfig.vtype.vlmul_sign
   vpu.io.dispatch_sb_id := dispatch_sb_id
   vpu.io.dispatch_next_senior := dispatch_next_senior
   vpu.io.dispatch_kill := dispatch_kill

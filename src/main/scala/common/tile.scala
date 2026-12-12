@@ -143,6 +143,9 @@ class BoomTile private(
   val roccs = p(BuildRoCC).map(_(p))
   roccs.map(_.atlNode).foreach { atl => tlMasterXbar.node :=* atl }
   roccs.map(_.tlNode).foreach { tl => tlOtherMastersNode :=* tl }
+
+  // CacheFlex: dedicated SPM port into the L2 (bound to the L2's sink by the subsystem)
+  val cacheFlexNode = p(CacheFlexKey).map(c => BundleBridgeSource(() => new CacheFlexL2Port(c)))
 }
 
 /**
@@ -173,6 +176,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
   // Connect the core pipeline to other intra-tile modules
   outer.frontend.module.io.cpu <> core.io.ifu
   core.io.lsu <> lsu.io.core
+  outer.cacheFlexNode.foreach { n => n.bundle <> core.io.cacheflex.get }
 
   //fpuOpt foreach { fpu => core.io.fpu <> fpu.io } RocketFpu - not needed in boom
   core.io.rocc := DontCare

@@ -62,6 +62,8 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
     val trace = Output(Vec(coreParams.retireWidth, new TracedInstruction))
     val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W)
+    // CacheFlex: dedicated SPM port to the L2 (bound to the tile's BundleBridge source)
+    val cacheflex = p(freechips.rocketchip.tile.CacheFlexKey).map(c => new freechips.rocketchip.tile.CacheFlexL2Port(c))
   }
   //**********************************
   // construct all of the modules
@@ -277,7 +279,13 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       ("ITLB miss",   () => io.ifu.perf.tlbMiss),
       ("DTLB miss",   () => io.lsu.perf.tlbMiss),
       ("L2 TLB miss", () => io.ptw.perf.l2miss)))))
-  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls))
+  val usingCacheFlex = p(freechips.rocketchip.tile.CacheFlexKey).isDefined
+  require(!usingCacheFlex || usingVector, "CacheFlex requires the Ocelot vector unit")
+  val cfCSRs = if (usingCacheFlex) cacheflex.CacheFlexParams.CSRS.map(c => freechips.rocketchip.tile.ExternalCSR(c.address, c.readOnly)) else Nil
+  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls,
+    externalCSRs = cfCSRs,
+    extraDelegableExceptions = if (usingCacheFlex) Seq(cacheflex.CacheFlexParams.MEDELEG_SPM_FAULT_BIT) else Nil,
+    xLenTval = usingCacheFlex))
   csr.io.inst foreach { c => c := DontCare }
   csr.io.rocc_interrupt := io.rocc.interrupt
 
@@ -1082,6 +1090,21 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
 
   csr.io.tval := Mux(tval_valid,
     RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)), 0.U)
+  // CacheFlex spm_fault (cause 24): full-XLEN tval (faulting spm_off / rs1 / spm_backing_ptr)
+  csr.io.fullTval.foreach { t =>
+    val ovi_io = exe_units.vec_exe_unit.io.ovi
+    t.valid := csr.io.exception && csr.io.cause === cacheflex.CacheFlexParams.CAUSE_SPM_FAULT.U
+    t.bits  := ovi_io.cf_tval
+  }
+  if (usingCacheFlex) {
+    val ovi_io = exe_units.vec_exe_unit.io.ovi
+    for (i <- cfCSRs.indices) {
+      csr.io.externalCSRs(i).rdata := ovi_io.cf_csr.get.rdata(i)
+      ovi_io.cf_csr.get.wen(i)     := csr.io.externalCSRs(i).wen
+    }
+    ovi_io.cf_csr.get.wdata := csr.io.externalCSRs.head.wdata
+    io.cacheflex.get <> ovi_io.cf_l2.get
+  }
 
   // TODO move this function to some central location (since this is used elsewhere).
   def encodeVirtualAddress(a0: UInt, ea: UInt) =
@@ -1473,6 +1496,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   when (rob.io.commit.valids.asUInt.orR ||
         csr.io.csr_stall ||
         io.rocc.busy ||
+        (if (usingCacheFlex) exe_units.vec_exe_unit.io.ovi.cf_busy else false.B) || // CacheFlex op in progress (e.g. dealloc sweep)
         reset.asBool) {
     idle_cycles := 0.U
   }

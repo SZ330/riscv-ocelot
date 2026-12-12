@@ -6,6 +6,8 @@ import chisel3.util._
 
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.rocket.{VConfig, VType}
+import freechips.rocketchip.tile.{CacheFlexKey, CacheFlexL2Port}
+import freechips.rocketchip.subsystem.ExtMem
 
 import boom.common._
 import boom.util._
@@ -14,6 +16,31 @@ import boom.util._
  * 
  * This allows requests to be killed much closer to the OVI boundary.
  */ 
+/**
+ * OP-V arithmetic encodings that the VPU classifies (the class tables of vsrc/vpu/tt_vec_illegal.sv) and that may
+ * therefore be issued before the PNR, i.e. speculatively, and be killed later. The VPU does not flag every reserved
+ * encoding as illegal, and a killed unclassified instruction (e.g. a wrong-path fetch from the middle of a 32-bit
+ * instruction) wedges it; such encodings -- and the few legal vs1-selected unary / move forms left out here -- are
+ * issued only once they reach the PNR.
+ */
+object VpuSpeculativeOk {
+  def apply(inst: UInt): Bool = {
+    val f3 = inst(14, 12)
+    val f6 = inst(31, 26)
+    def in(xs: Seq[Int]): Bool = xs.map(x => f6 === x.U).reduce(_ || _)
+    val opi = in(Seq(0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09, 0x0a, 0x0b, 0x0c, 0x0e, 0x10, 0x11, 0x12, 0x13,
+                     0x17, 0x20, 0x21, 0x22, 0x23, 0x25, 0x27, 0x28, 0x29, 0x2a, 0x2b) ++ (0x18 to 0x1f) ++ (0x2c to 0x2f)) ||
+              (f6 === 0x0f.U && f3 =/= 0.U) || (in(Seq(0x30, 0x31)) && f3 === 0.U)
+    val opm = (in(0x00 to 0x07) && f3 === 2.U) || in(0x08 to 0x0b) || (in(Seq(0x0e, 0x0f)) && f3 === 6.U) ||
+              in((0x20 to 0x27) ++ Seq(0x29, 0x2b, 0x2d, 0x2f) ++ (0x30 to 0x37) ++ Seq(0x38) ++ (0x3a to 0x3f))
+    val opf = in(Seq(0x00, 0x02, 0x04, 0x06, 0x08, 0x09, 0x0a, 0x20, 0x21, 0x24, 0x27) ++ (0x28 to 0x2f) ++
+                 Seq(0x18, 0x19, 0x1b, 0x1c, 0x1d, 0x1f, 0x30, 0x32, 0x38, 0x3c, 0x3d, 0x3e, 0x3f, 0x34, 0x36)) ||
+              (in(Seq(0x0e, 0x0f, 0x17)) && f3 === 5.U) || (in(Seq(0x01, 0x03, 0x05, 0x07, 0x31, 0x33)) && f3 === 1.U)
+    inst(6, 0) === "b1010111".U && MuxLookup(f3, false.B, Seq(
+      0.U -> opi, 3.U -> opi, 4.U -> opi, 2.U -> opm, 6.U -> opm, 1.U -> opf, 5.U -> opf))
+  }
+}
+
 class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
   extends BoomModule
 {
@@ -52,7 +79,7 @@ class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
     IsOlder(io.deq.bits.uop.rob_idx, io.rob_pnr_idx, io.rob_head_idx)
     || (io.deq.bits.uop.rob_idx === io.rob_pnr_idx)
     || (!kill_on_deq && (
-      !deq_is_load_store)) // <= allow non-load/store to bypass PNR
+      !deq_is_load_store && VpuSpeculativeOk(io.deq.bits.uop.inst))) // <= allow known non-load/store to bypass PNR
   )
 
   ////////////////////////////////////////////////////////////////
@@ -191,6 +218,12 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+
+  // CacheFlex (when enabled): external CSRs, SPM port to the L2, full-XLEN spm_fault tval, busy (watchdog)
+  val cf_csr  = p(CacheFlexKey).map(_ => new CacheFlexCsrIO)
+  val cf_l2   = p(CacheFlexKey).map(c => new CacheFlexL2Port(c))
+  val cf_tval = Output(UInt(xLen.W))
+  val cf_busy = Output(Bool())
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -219,6 +252,7 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   req_queue.io.exception    := io.core.exception
 
   val req_queue_uopc_is_vec    = ((req_queue.io.deq.bits.uop.uopc === uopVEC)      )
+  val req_queue_uopc_is_cf     = req_queue.io.deq.bits.uop.uopc === uopCF
   val req_queue_uopc_is_config = ((req_queue.io.deq.bits.uop.uopc === uopVSETVL)  ||
                                   (req_queue.io.deq.bits.uop.uopc === uopVSETVLI) ||
                                   (req_queue.io.deq.bits.uop.uopc === uopVSETIVLI) )
@@ -289,15 +323,60 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   // vset* writes vl/vtype in the CSRFile as soon as it fires, so hold it until it is the non-speculative ROB head
   val config_block = req_queue_uopc_is_config && req_queue.io.deq.bits.uop.rob_idx =/= io.core.rob_head_idx
 
-  when(req_queue_uopc_is_vec && !vstart_block && !ff_busy) {
+  ////////////////////////////////////////////////////////////////
+  // CacheFlex unit: serialized CacheFlex instructions (unique uops, issued only as the ROB head)
+
+  val cf_unit = p(CacheFlexKey).map { _ =>
+    val mem = p(ExtMem).getOrElse(throw new java.lang.IllegalArgumentException("CacheFlex requires a main memory port (ExtMem)")).master
+    Module(new CacheFlexUnit(mem.base, mem.size))
+  }
+  ovi_wrapper.io.spm := DontCare
+  ovi_wrapper.io.spm.active  := false.B
+  ovi_wrapper.io.spm.st_done := false.B
+  io.core.cf_tval := 0.U
+  io.core.cf_busy := false.B
+  cf_unit.foreach { cf =>
+    cf.io.req.noenq()
+    cf.io.vreq.nodeq()
+    cf.io.resp.ready := false.B
+    cf.io.vconfig := io.core.vconfig
+    cf.io.vstart  := io.core.vstart
+    cf.io.commit_valid   := io.core.commit_valid
+    cf.io.commit_rob_idx := io.core.commit_rob_idx
+    cf.io.exception      := io.core.exception
+    cf.io.csr <> io.core.cf_csr.get
+    io.core.cf_l2.get <> cf.io.l2
+    io.core.cf_tval := cf.io.tval
+    io.core.cf_busy := cf.io.busy
+    ovi_wrapper.io.spm <> cf.io.vec
+    cf.io.vdone.valid := ovi_wrapper.io.resp.valid
+    cf.io.vdone.bits  := ovi_wrapper.io.resp.bits.uop.rob_idx
+    cf.io.vxcpt       := ovi_wrapper.io.xcpt.valid
+  }
+  val cf_blocks = cf_unit.map(_.io.busy).getOrElse(false.B)
+
+  when(req_queue_uopc_is_vec && !vstart_block && !ff_busy && !cf_blocks) {
     ovi_wrapper.io.req   <> req_queue.io.deq
-  }.elsewhen(req_queue_uopc_is_config && !config_block && !ovi_wrapper.io.resp.valid && !ff_busy) {
+  }.elsewhen(req_queue_uopc_is_config && !config_block && !ovi_wrapper.io.resp.valid && !ff_busy && !cf_blocks) {
     vec_config_unit.io.req <> req_queue.io.deq
+  }.elsewhen(req_queue_uopc_is_cf && req_queue.io.deq.bits.uop.rob_idx === io.core.rob_head_idx) {
+    cf_unit.foreach { cf => cf.io.req <> req_queue.io.deq }
+  }
+  // spm_ld / spm_st go to the VPU from the CacheFlex unit
+  cf_unit.foreach { cf =>
+    when (cf.io.vreq.valid) { ovi_wrapper.io.req <> cf.io.vreq }
   }
 
+  val cf_resp_valid = cf_unit.map(_.io.resp.valid).getOrElse(false.B)
   when(ovi_wrapper.io.resp.valid) {
     io.resp <> ovi_wrapper.io.resp
     vec_config_unit.io.resp.nodeq()
+  }.elsewhen(cf_resp_valid) {
+    // the writeback port has no back-pressure (resp.ready is DontCare upstream): a CF response is taken in the
+    // cycle it is driven
+    cf_unit.foreach { cf => io.resp <> cf.io.resp; cf.io.resp.ready := true.B }
+    vec_config_unit.io.resp.nodeq()
+    ovi_wrapper.io.resp.nodeq()
   }.otherwise {
     io.resp <> vec_config_unit.io.resp
     ovi_wrapper.io.resp.nodeq()
@@ -312,4 +391,11 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   io.core.xcpt            := ovi_wrapper.io.xcpt
   io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
   io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
+  cf_unit.foreach { cf =>
+    when (cf.io.xcpt.valid) {
+      io.core.xcpt            := cf.io.xcpt
+      io.core.xcpt_vstart     := 0.U
+      io.core.xcpt_has_vstart := false.B
+    }
+  }
 }

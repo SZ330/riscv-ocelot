@@ -542,6 +542,25 @@ object VDecode extends DecodeConstants with VectorInstructions
 //scalastyle:on
 
 /**
+ * CacheFlex decode (codes from cacheflex.CacheFlexParams; strict: every other word of custom-0/1 stays illegal).
+ * All seven instructions are unique (serialized at the ROB head) and execute in the CacheFlex unit behind the
+ * vector issue queue; only spm_ld / spm_st are vector instructions (they need mstatus.VS != Off).
+ */
+object CacheFlexDecode extends DecodeConstants
+{
+  import cacheflex.{CacheFlexParams => CF}
+  val table: Array[(BitPat, List[BitPat])] = Array(
+    BitPat(CF.SPM_CONFIG_BITPAT)     -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    BitPat(CF.SPM_ALLOCATE_BITPAT)   -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    BitPat(CF.SPM_DEALLOCATE_BITPAT) -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    BitPat(CF.SPM_LD_BITPAT)         -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, Y),
+    BitPat(CF.SPM_ST_BITPAT)         -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, Y),
+    BitPat(CF.SPM_CP_BITPAT)         -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N),
+    BitPat(CF.SPM_WB_BITPAT)         -> List(Y, N, X, uopCF, IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X, 0.U, N, N, N, Y, N, CSR.N, N)
+  )
+}
+
+/**
  * RoCC initial decode
  */
 object RoCCDecode extends DecodeConstants
@@ -622,6 +641,9 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   if (usingRoCC) decode_table ++= RoCCDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
   if (usingVector) decode_table ++= VDecode.table
+  val usingCacheFlex = p(freechips.rocketchip.tile.CacheFlexKey).isDefined
+  require(!(usingCacheFlex && usingRoCC), "CacheFlex claims custom-0/1: no RoCC accelerator may be attached")
+  if (usingCacheFlex) decode_table ++= CacheFlexDecode.table
 
   val inst = uop.inst
 
@@ -644,7 +666,9 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
     cs.is_amo && !io.status.isa('a'-'a')  ||
     (cs.fp_val && !cs.fp_single) && !io.status.isa('d'-'a') ||
     csr_en && (io.csr_decode.read_illegal || !csr_ren && io.csr_decode.write_illegal) ||
-    ((sfence || system_insn) && io.csr_decode.system_illegal)
+    ((sfence || system_insn) && io.csr_decode.system_illegal) ||
+    // CacheFlex spm_config / spm_allocate / spm_deallocate (custom-1) are S/M-mode only
+    (cs.uopc === uopCF && inst(6,0) === cacheflex.CacheFlexParams.OPCODE_CUSTOM_1.U && io.status.prv === freechips.rocketchip.rocket.PRV.U.U)
 
 //     cs.div && !csr.io.status.isa('m'-'a') || TODO check for illegal div instructions
 
