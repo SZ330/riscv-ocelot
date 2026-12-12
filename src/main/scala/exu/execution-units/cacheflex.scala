@@ -277,11 +277,10 @@ class CacheFlexUnit(memBase: BigInt, memSize: BigInt)(implicit p: Parameters) ex
       val bm   = fld(CF.SPM_DEALLOC_RS1_WAY_BITMAP, rs1)
       val pres = fld(CF.SPM_DEALLOC_RS1_PRESERVE, rs1).asBool
       val ok   = fld(CF.SPM_DEALLOC_RS1_RESERVED, rs1) === 0.U && bm =/= 0.U && (bm & ~way_map) === 0.U
-      // spill targets: backing + [0, (rank of the highest returned way + 1) * way_bytes)
-      val hiWay   = (nWays - 1).U - PriorityEncoder(Reverse(bm))
-      val rankEnd = PopCount(way_map & ((2.U << hiWay) - 1.U)(nWays-1, 0))
-      val backOk  = spm_backing =/= 0.U && spm_backing(log2Ceil(slotB)-1, 0) === 0.U &&
-                    inMem(spm_backing, rankEnd << wayShift)
+      // spm_backing_ptr is stored as written; zero / misaligned is BACKING_INVALID here, a spill target
+      // outside main memory (PMA) is found by the L2's read-only pre-pass of the preserve sweep
+      val backOk  = spm_backing =/= 0.U &&
+                    spm_backing(log2Ceil(CF.SPM_BACKING_PTR_ALIGN_BYTES)-1, 0) === 0.U
       when (!ok) { fault(CF.SPM_FAULT_ILLEGAL_BITMAP, CF.SPM_FAULT_ILLEGAL_BITMAP_FLAG_BIT, rs1) }
       .elsewhen (pres && !backOk) { fault(CF.SPM_FAULT_BACKING_INVALID, CF.SPM_FAULT_BACKING_INVALID_FLAG_BIT, spm_backing) }
       .otherwise {
@@ -340,7 +339,9 @@ class CacheFlexUnit(memBase: BigInt, memSize: BigInt)(implicit p: Parameters) ex
     val r = io.l2.resp.bits
     when (r.conv === Conv.CLEAN) { cnt(CNT_CC) := cnt(CNT_CC) + 1.U }
     when (r.conv === Conv.DIRTY) { cnt(CNT_CD) := cnt(CNT_CD) + 1.U }
-    when (l2cmd === L2Cmd.SWEEP) {
+    when (l2cmd === L2Cmd.SWEEP && r.backingInvalid) {
+      fault(CF.SPM_FAULT_BACKING_INVALID, CF.SPM_FAULT_BACKING_INVALID_FLAG_BIT, spm_backing)
+    } .elsewhen (l2cmd === L2Cmd.SWEEP) {
       cnt(CNT_SP) := cnt(CNT_SP) + r.spills
       rd          := r.spills
       way_map     := way_map & ~sweepMap
