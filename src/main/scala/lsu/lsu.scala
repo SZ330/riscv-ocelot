@@ -235,6 +235,7 @@ class LSUCoreIO(implicit p: Parameters) extends BoomBundle()(p)
   val exception    = Input(Bool())
 
   val fencei_rdy  = Output(Bool())
+  val cf_idle     = Output(Bool())   // CacheFlex: no scalar/vector memory op in flight
 
   val lxcpt       = Output(Valid(new Exception))
 
@@ -659,6 +660,10 @@ class LSU(implicit p: Parameters, edge: TLEdgeOut) extends BoomModule()(p)
 
   io.dmem.force_order   := io.core.fence_dmem
   io.core.fencei_rdy    := !stq_nonempty && io.dmem.ordered
+  // CacheFlex: used only while a CacheFlex op sits at the ROB head, so every older store (scalar or vector) is
+  // committed; a committed store leaves the STQ only once performed (vector: after all its DSQ packets succeeded).
+  // Younger (uncommitted, speculative) stores must not be waited for.
+  io.core.cf_idle       := !(stq(stq_head).valid && stq(stq_head).bits.committed) && io.dmem.ordered
 
 
   val dsq_full = WireInit(false.B)

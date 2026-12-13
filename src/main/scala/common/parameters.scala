@@ -98,6 +98,7 @@ case class BoomCoreParams(
   scontextWidth: Int = 0,
   trace: Boolean = false,
   enableVector: Boolean = false,
+  enableCacheFlex: Boolean = false,
   setvLen: Int = 128,
   setvMemDataBits: Int = 64,
 
@@ -162,6 +163,7 @@ class BoomCustomCSRs(implicit p: Parameters) extends freechips.rocketchip.tile.C
 trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
 {
   val boomParams: BoomCoreParams = tileParams.core.asInstanceOf[BoomCoreParams]
+  def usingCacheFlex: Boolean = boomParams.enableCacheFlex
 
   //************************************
   // Superscalar Widths

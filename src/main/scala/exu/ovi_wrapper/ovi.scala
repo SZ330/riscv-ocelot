@@ -59,6 +59,14 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
       val vl      = UInt(log2Up(maxVLMax + 1).W)
     }))
 
+
+  // CacheFlex: SPM state for the vector spm_ld / spm_st checks, and the fault description of a completing uop
+  val cf_enable    = Input(Bool())
+  val cf_base      = Input(UInt(64.W))
+  val cf_bound     = Input(UInt(64.W))
+  val cf_spm_bytes = Input(UInt(24.W))
+  val cf_fault     = Output(Valid(new Bundle { val code = UInt(3.W); val tval = UInt(64.W) }))
+
     val core = new Bundle {
       val rob_pnr_idx  = Input(UInt(robAddrSz.W))
       val rob_head_idx = Input(UInt(robAddrSz.W))
@@ -69,6 +77,35 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
 
   io := DontCare
   val vpu = Module(new tt_vpu_ovi(vLen))
+
+  // ------------------------------------------------------------------ CacheFlex spm_ld / spm_st
+  // spm_ld/spm_st are rewritten into unit-stride vle<SEW>.v / vse<SEW>.v (LMUL = 1, vm kept) whose base is the
+  // uncached SPM aperture + spm_off; the CacheFlex engine in the L2 serves the aperture directly from the SPM ways.
+  // Alignment / bounds over the full vlenb span are checked here, before any side effect: a faulting op is sent
+  // with vl = 0 (no memory packets at all) and completes with spm_fault (cause 24).
+  val cf_uop     = io.req.bits.uop
+  val cf_is_spm  = cf_uop.cf_op === 1.U || cf_uop.cf_op === 2.U
+  val cf_off     = io.req.bits.rs1_data
+  val cf_vlenb   = (vLen / 8).U
+  val cf_misal   = cf_off(log2Ceil(vLen / 8) - 1, 0) =/= 0.U
+  val cf_oob     = cf_off < io.cf_base || (cf_off +& cf_vlenb) > io.cf_bound || (cf_off +& cf_vlenb) > io.cf_spm_bytes
+  val cf_lmul_bad = io.vconfig.vtype.vlmul_sign || io.vconfig.vtype.vlmul_mag =/= 0.U
+  val cf_fault_now = cf_is_spm && (!io.cf_enable || cf_misal || cf_oob || cf_lmul_bad)
+  val cf_code    = Mux(!io.cf_enable, cacheflex.CacheFlexParams.faultDisabled.U,
+                   Mux(cf_misal, cacheflex.CacheFlexParams.faultAlign.U, cacheflex.CacheFlexParams.faultBounds.U))
+  val cf_width   = MuxLookup(io.vconfig.vtype.vsew, "b000".U, Seq(0.U -> "b000".U, 1.U -> "b101".U, 2.U -> "b110".U, 3.U -> "b111".U))
+  val req_m      = WireInit(io.req.bits)
+  when (cf_is_spm) {
+    req_m.uop.inst := Cat(0.U(6.W), cf_uop.inst(25), 0.U(5.W), cf_uop.inst(19, 15), cf_width, cf_uop.inst(11, 7),
+                          Mux(cf_uop.cf_op === 1.U, "b0000111".U(7.W), "b0100111".U(7.W)))
+    req_m.rs1_data := cacheflex.CacheFlexParams.spmApertureBase.U + cf_off
+  }
+  val vconfig_m  = WireInit(io.vconfig)
+  when (cf_fault_now) { vconfig_m.vl := 0.U }
+  val cf_fv      = RegInit(VecInit(Seq.fill(32)(false.B)))
+  val cf_fcode   = Reg(Vec(32, UInt(3.W)))
+  val cf_ftval   = Reg(Vec(32, UInt(64.W)))
+  val cf_fill    = Reg(Vec(32, Bool()))          // fault is illegal-instruction (LMUL != 1) instead of spm_fault
   val scoreboard = Module(new OviScoreboard(32))
 
   // == sb connections ==
@@ -128,12 +165,18 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   val vfault_trim = vfault_done && vfault_fof && (vfault_cur.idx =/= 0.U)
   val vfault_trap = vfault_done && !vfault_trim
 
-  io.xcpt.valid         := (vpu.io.completed_valid && vpu.io.completed_illegal) || vfault_trap
+  val cf_fhit = vpu.io.completed_valid && !vpu.io.completed_illegal && cf_fv(vpu.io.completed_sb_id)
+  io.cf_fault.valid     := cf_fhit && !cf_fill(vpu.io.completed_sb_id)
+  io.cf_fault.bits.code := cf_fcode(vpu.io.completed_sb_id)
+  io.cf_fault.bits.tval := cf_ftval(vpu.io.completed_sb_id)
+  io.xcpt.valid         := (vpu.io.completed_valid && vpu.io.completed_illegal) || vfault_trap || cf_fhit
   io.xcpt.bits.uop      := resp_uop
-  io.xcpt.bits.cause    := Mux(vpu.io.completed_illegal, freechips.rocketchip.rocket.Causes.illegal_instruction.U, vfault_cur.cause)
+  io.xcpt.bits.cause    := Mux(vpu.io.completed_illegal, freechips.rocketchip.rocket.Causes.illegal_instruction.U,
+                           Mux(cf_fhit, Mux(cf_fill(vpu.io.completed_sb_id), freechips.rocketchip.rocket.Causes.illegal_instruction.U,
+                                            cacheflex.CacheFlexParams.spmFaultCause.U), vfault_cur.cause))
   io.xcpt.bits.badvaddr := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.addr)
   io.xcpt_vstart        := Mux(vpu.io.completed_illegal, 0.U, vfault_cur.idx)
-  io.xcpt_has_vstart    := !vpu.io.completed_illegal && vfault_trap
+  io.xcpt_has_vstart    := !vpu.io.completed_illegal && vfault_trap && !cf_fhit
   io.set_vl_ff.valid       := vfault_trim
   io.set_vl_ff.bits.rob_idx := resp_uop.rob_idx
   io.set_vl_ff.bits.vl      := vfault_cur.idx
@@ -245,8 +288,8 @@ class OviWrapper(implicit p: Parameters) extends BoomModule
   // an illegal load/store never reaches the VPU memory sync handshake, so it must not occupy vLSIQueue/sbIdQueue
   when(io.req.fire && (req_uop.uses_stq || req_uop.uses_ldq) && !vpu.io.issue_illegal) {
     vLSIQueue.io.enq.valid := true.B
-    vLSIQueue.io.enq.bits.req     := io.req.bits
-    vLSIQueue.io.enq.bits.vconfig := io.vconfig
+    vLSIQueue.io.enq.bits.req     := req_m
+    vLSIQueue.io.enq.bits.vconfig := vconfig_m
     vLSIQueue.io.enq.bits.vxrm    := io.vxrm
     vLSIQueue.io.enq.bits.fcsr_rm := io.fcsr_rm
     vLSIQueue.io.enq.bits.vstart  := io.vstart
@@ -593,7 +636,13 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
   vpu.io.clk := clock
   vpu.io.reset_n := ~reset.asBool
   vpu.io.issue_valid := io.req.fire
-  vpu.io.issue_inst := io.req.bits.uop.inst
+  vpu.io.issue_inst := req_m.uop.inst
+  when (io.req.fire) {
+    cf_fv(next_sb_id)    := cf_fault_now
+    cf_fcode(next_sb_id) := cf_code
+    cf_ftval(next_sb_id) := cf_off
+    cf_fill(next_sb_id)  := cf_lmul_bad
+  }
   vpu.io.issue_sb_id := next_sb_id
   vpu.io.issue_scalar_opnd := Mux(
     io.req.bits.uop.lrs1_rtype === RT_FLT,
@@ -610,7 +659,7 @@ MemSyncEnd := (io.vGenIO.resp.bits.vectorDone && io.vGenIO.resp.valid) || MemSbR
     io.vconfig.vtype.vlmul_mag, // vlmul
     io.fcsr_rm, // frm
     io.vxrm, // vxrm
-    Cat(0.U((15-log2Ceil(vLen+1)).W), io.vconfig.vl), // vl
+    Cat(0.U((15-log2Ceil(vLen+1)).W), vconfig_m.vl), // vl
     Cat(0.U((14-log2Ceil(vLen+1)).W), io.vstart), // vstart
   )
   vpu.io.issue_vcsr_lmulb2 := io.vconfig.vtype.vlmul_sign

@@ -47,13 +47,16 @@ class OviReqQueue(val num_entries: Int)(implicit p: Parameters)
   // Allow enqueue when not full
   io.enq.ready := entries_valid.asUInt =/= Fill(num_entries, 1.U)
 
-  // Allow dequeue when not empty and past PNR
+  // Allow dequeue when not empty and past PNR.
+  // CacheFlex bring-up: speculative (pre-PNR) issue of non-memory vector ops was disabled. A wrong-path fetch of
+  // garbage bytes (after a mispredicted return) decoded as a reserved OPIVV encoding, was issued to the VPU, then
+  // killed, after which the VPU never completed the next vector load (isa_bounds_width @ VLEN=1024 hang).
   io.deq.valid := entries_valid.asUInt =/= 0.U && (
     IsOlder(io.deq.bits.uop.rob_idx, io.rob_pnr_idx, io.rob_head_idx)
     || (io.deq.bits.uop.rob_idx === io.rob_pnr_idx)
-    || (!kill_on_deq && (
-      !deq_is_load_store)) // <= allow non-load/store to bypass PNR
   )
+  dontTouch(deq_is_load_store)
+  dontTouch(kill_on_deq)
 
   ////////////////////////////////////////////////////////////////
 
@@ -191,6 +194,13 @@ class OviWrapperCoreIO(implicit p: Parameters) extends BoomBundle
   val commit_rob_idx = Input(Vec(coreWidth, UInt(robAddrSz.W)))
 
   val set_vxsat = Output(Valid(UInt(robAddrSz.W))) // vxsat of a completed vec uop (bits = rob_idx); applied at ROB commit
+
+  // CacheFlex: SPM state for the vector spm_ld / spm_st checks, and the fault description of a completing uop
+  val cf_enable    = Input(Bool())
+  val cf_base      = Input(UInt(64.W))
+  val cf_bound     = Input(UInt(64.W))
+  val cf_spm_bytes = Input(UInt(24.W))
+  val cf_fault     = Output(Valid(new Bundle { val code = UInt(3.W); val tval = UInt(64.W) }))
 }
 
 class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
@@ -310,6 +320,11 @@ class OviWrapperWrapper(implicit p: Parameters) extends BoomModule // Yeah...
   io.core.set_vxsat := ovi_wrapper.io.set_vxsat
   io.core.set_vl_ff       := ovi_wrapper.io.set_vl_ff
   io.core.xcpt            := ovi_wrapper.io.xcpt
+  ovi_wrapper.io.cf_enable    := io.core.cf_enable
+  ovi_wrapper.io.cf_base      := io.core.cf_base
+  ovi_wrapper.io.cf_bound     := io.core.cf_bound
+  ovi_wrapper.io.cf_spm_bytes := io.core.cf_spm_bytes
+  io.core.cf_fault            := ovi_wrapper.io.cf_fault
   io.core.xcpt_vstart     := ovi_wrapper.io.xcpt_vstart
   io.core.xcpt_has_vstart := ovi_wrapper.io.xcpt_has_vstart
 }

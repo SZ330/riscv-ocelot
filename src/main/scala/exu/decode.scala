@@ -468,6 +468,33 @@ trait VectorInstructions {
    def V_VSETVL   = BitPat("b1000000??????????111?????1010111")
 }
 
+/**
+ * CacheFlex decode (encodings from contracts/interface_registry.json via hw/generated/CacheFlexParams.scala).
+ * spm_ld / spm_st decode as vector unit-stride loads/stores (the OVI wrapper rewrites them into vle/vse with
+ * EEW = SEW targeting the SPM aperture); the management/bridge ops go to the CacheFlex RoCC unit.
+ */
+object CacheFlexDecode extends DecodeConstants
+{
+  import cacheflex.{CacheFlexParams => CFP}
+  private def f3(x: Int) = String.format("%3s", Integer.toBinaryString(x)).replace(' ', '0')
+  private def op(x: Int) = String.format("%7s", Integer.toBinaryString(x)).replace(' ', '0')
+  def SPM_LD     = BitPat("b000000?00000?????" + f3(CFP.f3SpmLd) + "?????" + op(CFP.opcCustom0))
+  def SPM_ST     = BitPat("b000000?00000?????" + f3(CFP.f3SpmSt) + "?????" + op(CFP.opcCustom0))
+  def SPM_CP     = BitPat("b0000000??????????" + f3(CFP.f3SpmCp) + "00000" + op(CFP.opcCustom0))
+  def SPM_WB     = BitPat("b0000000??????????" + f3(CFP.f3SpmWb) + "00000" + op(CFP.opcCustom0))
+  def SPM_CONFIG = BitPat("b0000000??????????" + f3(CFP.f3SpmConfig) + "?????" + op(CFP.opcCustom1))
+  def SPM_ALLOC  = BitPat("b000000000000?????" + f3(CFP.f3SpmAllocate) + "?????" + op(CFP.opcCustom1))
+  def SPM_DEALLOC= BitPat("b000000000000?????" + f3(CFP.f3SpmDeallocate) + "?????" + op(CFP.opcCustom1))
+  val table: Array[(BitPat, List[BitPat])] = Array(
+  SPM_LD     ->List(Y, N, X, uopVEC,  IQT_VEC, FU_VEC, RT_VEC, RT_FIX, RT_X,   N, IS_X, Y, N, N, N, N, M_XRD, 0.U, N, N, N, N, N, CSR.N, Y),
+  SPM_ST     ->List(Y, N, X, uopVEC,  IQT_VEC, FU_VEC, RT_X,   RT_FIX, RT_X,   N, IS_X, N, Y, N, N, N, M_XWR, 0.U, N, N, N, N, N, CSR.N, Y),
+  SPM_CP     ->List(Y, N, X, uopROCC, IQT_INT, FU_CSR, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, N, N, CSR.N, N),
+  SPM_WB     ->List(Y, N, X, uopROCC, IQT_INT, FU_CSR, RT_X,   RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, N, N, CSR.N, N),
+  SPM_CONFIG ->List(Y, N, X, uopROCC, IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_FIX, N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, N, N, CSR.N, N),
+  SPM_ALLOC  ->List(Y, N, X, uopROCC, IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, N, N, CSR.N, N),
+  SPM_DEALLOC->List(Y, N, X, uopROCC, IQT_INT, FU_CSR, RT_FIX, RT_FIX, RT_X,   N, IS_X, N, N, N, N, N, M_X,   0.U, N, N, N, N, N, CSR.N, N))
+}
+
 object VDecode extends DecodeConstants with VectorInstructions
 {
   val table: Array[(BitPat, List[BitPat])] = Array(
@@ -619,7 +646,8 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   var decode_table = XDecode.table
   if (usingFPU) decode_table ++= FDecode.table
   if (usingFPU && usingFDivSqrt) decode_table ++= FDivSqrtDecode.table
-  if (usingRoCC) decode_table ++= RoCCDecode.table
+  if (usingRoCC && !usingCacheFlex) decode_table ++= RoCCDecode.table
+  if (usingCacheFlex) decode_table ++= CacheFlexDecode.table
   decode_table ++= (if (xLen == 64) X64Decode.table else X32Decode.table)
   if (usingVector) decode_table ++= VDecode.table
 
@@ -635,6 +663,15 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   val sfence = cs.uopc === uopSFENCE
 
   val cs_legal = cs.legal
+
+  // CacheFlex: classify, privilege (spm_config/allocate/deallocate are S/M only), masked spm_ld into v0 is illegal
+  val cf_is_ld   = if (usingCacheFlex) CacheFlexDecode.SPM_LD === inst else false.B
+  val cf_is_st   = if (usingCacheFlex) CacheFlexDecode.SPM_ST === inst else false.B
+  val cf_is_mgmt = if (usingCacheFlex) (CacheFlexDecode.SPM_CONFIG === inst || CacheFlexDecode.SPM_ALLOC === inst ||
+                                        CacheFlexDecode.SPM_DEALLOC === inst) else false.B
+  val cf_is_br   = if (usingCacheFlex) (CacheFlexDecode.SPM_CP === inst || CacheFlexDecode.SPM_WB === inst) else false.B
+  val cf_illegal = (cf_is_mgmt && io.status.prv === freechips.rocketchip.rocket.PRV.U.U) ||
+                   (cf_is_ld && !inst(25) && inst(11, 7) === 0.U)
 //   dontTouch(cs_legal)
 
   val id_illegal_insn = !cs_legal ||
@@ -644,7 +681,8 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
     cs.is_amo && !io.status.isa('a'-'a')  ||
     (cs.fp_val && !cs.fp_single) && !io.status.isa('d'-'a') ||
     csr_en && (io.csr_decode.read_illegal || !csr_ren && io.csr_decode.write_illegal) ||
-    ((sfence || system_insn) && io.csr_decode.system_illegal)
+    ((sfence || system_insn) && io.csr_decode.system_illegal) ||
+    cf_illegal
 
 //     cs.div && !csr.io.status.isa('m'-'a') || TODO check for illegal div instructions
 
@@ -708,11 +746,17 @@ class DecodeUnit(implicit p: Parameters) extends BoomModule
   uop.uses_stq   := cs.uses_stq
   uop.is_amo     := cs.is_amo
   uop.is_vec     := cs.is_vec
+  uop.cf_op      := Mux(cf_is_ld, 1.U, Mux(cf_is_st, 2.U, Mux(cf_is_mgmt || cf_is_br, 3.U, 0.U)))
   uop.is_fence   := cs.is_fence
   uop.is_fencei  := cs.is_fencei
   uop.is_sys_pc2epc   := cs.is_sys_pc2epc
-  uop.is_unique  := cs.inst_unique
-  uop.flush_on_commit := cs.flush_on_commit || (csr_en && !csr_ren && io.csr_decode.write_flush)
+  // CacheFlex management/bridge ops dispatch into an empty, drained pipeline (Stage-A serialization). Vector
+  // spm_ld/spm_st are ordinary (non-unique) vector memory ops: like all vector memory ops they reach the VPU only past
+  // the PNR, and they are held at dispatch while an older CacheFlex unit op is in flight (core.scala wait_for_cf).
+  uop.is_unique  := cs.inst_unique || cf_is_mgmt || cf_is_br
+  // CacheFlex management/bridge ops write memory / SPM state through the CacheFlex unit, outside the LSU's
+  // ordering checks: refetch everything younger once they commit (younger loads then observe spm_wb data).
+  uop.flush_on_commit := cs.flush_on_commit || (csr_en && !csr_ren && io.csr_decode.write_flush) || cf_is_mgmt || cf_is_br
 
   uop.bypassable   := cs.bypassable
 

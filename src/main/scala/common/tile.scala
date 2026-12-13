@@ -176,6 +176,17 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
 
   //fpuOpt foreach { fpu => core.io.fpu <> fpu.io } RocketFpu - not needed in boom
   core.io.rocc := DontCare
+  // CacheFlex unit <-> core (CSRs, counters, fault description, SPM state)
+  core.io.cf := DontCare
+  core.io.cf.csr_rdata := VecInit(Seq.fill(core.io.cf.csr_rdata.size)(0.U(64.W)))
+  core.io.cf.enable := false.B
+  core.io.cf.base := 0.U
+  core.io.cf.bound := 0.U
+  core.io.cf.spm_bytes := 0.U
+  core.io.cf.last_fault := false.B
+  core.io.cf.last_code := 0.U
+  core.io.cf.last_tval := 0.U
+  outer.roccs.collect { case c: boom.cacheflex.CacheFlexRoCC => c }.foreach { c => c.module.cfio <> core.io.cf }
 
   // RoCC
   if (outer.roccs.size > 0) {

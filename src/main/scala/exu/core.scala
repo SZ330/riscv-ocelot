@@ -58,6 +58,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     val ifu = new boom.ifu.BoomFrontendIO
     val ptw = Flipped(new freechips.rocketchip.rocket.DatapathPTWIO())
     val rocc = Flipped(new freechips.rocketchip.tile.RoCCCoreIO())
+    val cf = new boom.cacheflex.CacheFlexCoreIO
     val lsu = Flipped(new boom.lsu.LSUCoreIO)
     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
     val trace = Output(Vec(coreParams.retireWidth, new TracedInstruction))
@@ -277,7 +278,11 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       ("ITLB miss",   () => io.ifu.perf.tlbMiss),
       ("DTLB miss",   () => io.lsu.perf.tlbMiss),
       ("L2 TLB miss", () => io.ptw.perf.l2miss)))))
-  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls))
+  require(!usingCacheFlex || usingVector, "CacheFlex requires the Ocelot vector unit (spm_ld/spm_st, fault port)")
+  val csr = Module(new freechips.rocketchip.rocket.CSRFile(perfEvents, boomParams.customCSRs.decls,
+    if (usingCacheFlex) Some(freechips.rocketchip.rocket.CacheFlexCSRParams(cacheflex.CacheFlexParams.csrFirst,
+      cacheflex.CacheFlexParams.csrLast - cacheflex.CacheFlexParams.csrFirst + 1, cacheflex.CacheFlexParams.csrFirstRO,
+      cacheflex.CacheFlexParams.spmFaultCause)) else None))
   csr.io.inst foreach { c => c := DontCare }
   csr.io.rocc_interrupt := io.rocc.interrupt
 
@@ -698,6 +703,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
   val wait_for_empty_pipeline = (0 until coreWidth).map(w => (dis_uops(w).is_unique || custom_csrs.disableOOO) &&
                                   (!rob.io.empty || !io.lsu.fencei_rdy || dis_prior_slot_valid(w)))
   val rocc_shim_busy = if (usingRoCC) !exe_units.rocc_unit.io.rocc.rxq_empty else false.B
+  // CacheFlex: vector spm_ld/spm_st must observe all older CacheFlex unit ops (spm_cp RAW, allocation, owner)
+  val wait_for_cf = (0 until coreWidth).map(w =>
+                        (dis_uops(w).cf_op === 1.U || dis_uops(w).cf_op === 2.U) && (io.rocc.busy || rocc_shim_busy))
   val wait_for_rocc = (0 until coreWidth).map(w =>
                         (dis_uops(w).is_fence || dis_uops(w).is_fencei) && (io.rocc.busy || rocc_shim_busy))
   val rxq_full = if (usingRoCC) exe_units.rocc_unit.io.rocc.rxq_full else false.B
@@ -714,6 +722,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
                       || !dispatcher.io.ren_uops(w).ready
                       || wait_for_empty_pipeline(w)
                       || wait_for_rocc(w)
+                      || wait_for_cf(w)
                       || dis_prior_slot_unique(w)
                       || dis_rocc_alloc_stall(w)
                       || brupdate.b1.mispredict_mask =/= 0.U
@@ -1080,8 +1089,29 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
       Causes.store_page_fault.U,
       Causes.fetch_page_fault.U)
 
+  // CacheFlex: spm_fault (cause 24) reports the full-XLEN faulting operand
+  val cf_tval = RegInit(0.U(xLen.W))
+  val cf_code = RegInit(0.U(3.W))
   csr.io.tval := Mux(tval_valid,
-    RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)), 0.U)
+    RegNext(encodeVirtualAddress(rob.io.com_xcpt.bits.badvaddr, rob.io.com_xcpt.bits.badvaddr)),
+    Mux(csr.io.exception && csr.io.cause === cacheflex.CacheFlexParams.spmFaultCause.U && usingCacheFlex.B, cf_tval, 0.U))
+  io.cf.fault_commit.valid := csr.io.exception && csr.io.cause === cacheflex.CacheFlexParams.spmFaultCause.U && usingCacheFlex.B
+  io.cf.fault_commit.bits  := cf_code
+  io.cf.vlenb := (vLen / 8).U
+  io.cf.pmp := csr.io.pmp
+  io.cf.lsu_idle := io.lsu.cf_idle
+  io.cf.inc_ld := PopCount((0 until coreWidth).map(w => rob.io.commit.arch_valids(w) && rob.io.commit.uops(w).cf_op === 1.U))
+  io.cf.inc_st := PopCount((0 until coreWidth).map(w => rob.io.commit.arch_valids(w) && rob.io.commit.uops(w).cf_op === 2.U))
+  io.cf.csr_wen := false.B
+  io.cf.csr_waddr := 0.U
+  io.cf.csr_wdata := 0.U
+  csr.io.cacheflex.foreach { c =>
+    c.rdata := io.cf.csr_rdata
+    c.tval  := cf_tval
+    io.cf.csr_wen := c.wen
+    io.cf.csr_waddr := c.waddr
+    io.cf.csr_wdata := c.wdata
+  }
 
   // TODO move this function to some central location (since this is used elsewhere).
   def encodeVirtualAddress(a0: UInt, ea: UInt) =
@@ -1439,6 +1469,22 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     rob.io.vxcpt            := ovi_io.xcpt
     rob.io.vxcpt_vstart     := ovi_io.xcpt_vstart
     rob.io.vxcpt_has_vstart := ovi_io.xcpt_has_vstart
+    ovi_io.cf_enable    := io.cf.enable
+    ovi_io.cf_base      := io.cf.base
+    ovi_io.cf_bound     := io.cf.bound
+    ovi_io.cf_spm_bytes := io.cf.spm_bytes
+    when (ovi_io.cf_fault.valid) { cf_tval := ovi_io.cf_fault.bits.tval; cf_code := ovi_io.cf_fault.bits.code }
+    if (usingRoCC) {
+      // CacheFlex unit faults (management/bridge ops at the ROB head) share the vector exception port; such an op
+      // is the oldest instruction, so a same-cycle vector exception (necessarily younger) is flushed anyway.
+      val cfx = exe_units.rocc_unit.io.rocc.cf_xcpt
+      when (cfx.valid) {
+        rob.io.vxcpt            := cfx
+        rob.io.vxcpt_has_vstart := false.B
+        cf_tval := io.cf.last_tval
+        cf_code := io.cf.last_code
+      }
+    }
     ovi_io.commit_valid     := rob.io.commit.valids
     ovi_io.commit_rob_idx   := rob.io.commit.uops.map(_.rob_idx)
   }
@@ -1730,6 +1776,9 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
     exe_units.rocc_unit.io.rocc.dis_uops     := dis_uops
     exe_units.rocc_unit.io.rocc.rob_head_idx := rob.io.rob_head_idx
     exe_units.rocc_unit.io.rocc.rob_pnr_idx  := rob.io.rob_pnr_idx
+    exe_units.rocc_unit.io.rocc.cf_lsu_idle  := io.lsu.cf_idle
+    exe_units.rocc_unit.io.rocc.cf_last_fault := io.cf.last_fault
+    exe_units.rocc_unit.io.rocc.cf_last_tval := io.cf.last_tval
     exe_units.rocc_unit.io.com_exception     := rob.io.flush.valid
     exe_units.rocc_unit.io.status            := csr.io.status
 

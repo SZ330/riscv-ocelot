@@ -37,6 +37,12 @@ class RoCCShimCoreIO(implicit p: Parameters) extends BoomBundle
   val rob_head_idx     = Input(UInt(robAddrSz.W))
 
   val rocc             = Flipped(new RoCCCoreIO)
+
+  // CacheFlex
+  val cf_lsu_idle      = Input(Bool())
+  val cf_last_fault    = Input(Bool())
+  val cf_last_tval     = Input(UInt(xLen.W))
+  val cf_xcpt          = Output(Valid(new Exception))
 }
 
 /**
@@ -136,9 +142,12 @@ class RoCCShim(implicit p: Parameters) extends BoomModule
   io.core.rocc.cmd.valid := false.B
   rcq.io.enq.valid       := false.B
   rcq.io.enq.bits        := rxq_uop(rxq_head)
+  val head_is_cf = rxq_uop(rxq_head).cf_op === 3.U
+  val cf_can_go  = !head_is_cf || (rxq_uop(rxq_head).rob_idx === io.core.rob_head_idx && io.core.cf_lsu_idle)
   when (rxq_op_val   (rxq_head) &&
         rxq_val      (rxq_head) &&
-        rxq_committed(rxq_head) &&
+        (rxq_committed(rxq_head) || head_is_cf) &&
+        cf_can_go &&
         io.core.rocc.cmd.ready &&
         rcq.io.enq.ready) {
     io.core.rocc.cmd.valid         := true.B
@@ -150,6 +159,11 @@ class RoCCShim(implicit p: Parameters) extends BoomModule
 
     rxq_val(rxq_head)              := false.B
     rxq_head                       := WrapInc(rxq_head, numRxqEntries)
+    // a CacheFlex op is sent only at the ROB head, i.e. it can no longer be squashed by a branch
+    when (head_is_cf) {
+      rxq_committed(rxq_head)      := true.B
+      rxq_com_head                 := WrapInc(rxq_com_head, numRxqEntries)
+    }
   }
 
 
@@ -200,15 +214,21 @@ class RoCCShim(implicit p: Parameters) extends BoomModule
   // Handle responses
 
   // Either we get a response, or the RoCC op expects no response
-  val handle_resp = ((io.core.rocc.resp.valid || rcq.io.deq.bits.dst_rtype === RT_X)
+  val deq_is_cf = rcq.io.deq.bits.cf_op === 3.U
+  val handle_resp = ((io.core.rocc.resp.valid || (rcq.io.deq.bits.dst_rtype === RT_X && !deq_is_cf))
                   && io.resp.ready
                   && rcq.io.deq.valid)
 
-  io.core.rocc.resp.ready := io.resp.ready && rcq.io.deq.bits.dst_rtype =/= RT_X
+  io.core.rocc.resp.ready := io.resp.ready && (rcq.io.deq.bits.dst_rtype =/= RT_X || deq_is_cf)
+  io.core.cf_xcpt.valid := handle_resp && deq_is_cf && io.core.cf_last_fault
+  io.core.cf_xcpt.bits := DontCare
+  io.core.cf_xcpt.bits.uop := rcq.io.deq.bits
+  io.core.cf_xcpt.bits.cause := cacheflex.CacheFlexParams.spmFaultCause.U
+  io.core.cf_xcpt.bits.badvaddr := io.core.cf_last_tval
   io.resp.valid           := false.B
   rcq.io.deq.ready        := false.B
   when (handle_resp) {
-    assert((rcq.io.deq.bits.dst_rtype === RT_X)
+    assert((rcq.io.deq.bits.dst_rtype === RT_X) || deq_is_cf
         || io.core.rocc.resp.bits.rd === rcq.io.deq.bits.ldst,
       "RoCC response destination register does not match expected")
 
